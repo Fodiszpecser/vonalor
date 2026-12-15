@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -34,6 +35,14 @@ def _is_key_configured(api_key: str) -> bool:
     return True
 
 
+def _mask_debug_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "*" * len(key)
+    return key[:6] + "..." + key[-4:]
+
+
 def _normalize_next_stops(next_stops: Any) -> List[str]:
     if not isinstance(next_stops, list):
         return []
@@ -50,9 +59,22 @@ def _normalize_next_stops(next_stops: Any) -> List[str]:
 class AIClient:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
+        self.debug_events: List[Dict[str, Any]] = []
+        self._debug_max = 60
 
     def update_config(self, config: Dict[str, Any]) -> None:
         self.config = config
+
+    def get_debug_events(self, limit: int = 30) -> List[Dict[str, Any]]:
+        return list(self.debug_events[-max(1, min(limit, self._debug_max)):])[::-1]
+
+    def clear_debug_events(self) -> None:
+        self.debug_events = []
+
+    def _record_debug(self, event: Dict[str, Any]) -> None:
+        self.debug_events.append(event)
+        if len(self.debug_events) > self._debug_max:
+            self.debug_events = self.debug_events[-self._debug_max :]
 
     @property
     def _lang(self) -> str:
@@ -135,8 +157,25 @@ class AIClient:
         return json.dumps({"mode": mode, "language": self._lang, "data": payload}, ensure_ascii=False, indent=2)
 
     async def _call(self, mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        started = time.time()
+        debug: Dict[str, Any] = {
+            "ts": started,
+            "mode": mode,
+            "request": None,
+            "response_raw_text": None,
+            "response_cleaned_text": None,
+            "response_json": None,
+            "parsed": None,
+            "error": None,
+            "duration_ms": None,
+            "used_fallback": False,
+        }
+
         api_key = str(self.config.get("nvidia_api_key", "") or "")
         if not _is_key_configured(api_key):
+            debug["error"] = "missing_api_key"
+            debug["duration_ms"] = int((time.time() - started) * 1000)
+            self._last_debug = debug
             raise RuntimeError("missing_api_key")
 
         base_url = str(self.config.get("nvidia_base_url", "https://integrate.api.nvidia.com/v1")).rstrip("/")
@@ -156,37 +195,59 @@ class AIClient:
             body["reasoning_effort"] = reasoning
 
         headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {_mask_debug_key(api_key)}",
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        debug["request"] = {
+            "url": url,
+            "headers": headers,
+            "body": body,
+        }
 
-        # Extract content
-        choices = data.get("choices") or []
-        if not choices:
-            raise ValueError("no_choices")
-        message = choices[0].get("message") or {}
-        content = message.get("content")
-        if isinstance(content, list):
-            # some providers return segmented content
-            parts = []
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    parts.append(str(part.get("text", "")))
-                elif isinstance(part, str):
-                    parts.append(part)
-            content = "\n".join(parts)
-        if not isinstance(content, str):
-            raise ValueError("invalid_content")
-        cleaned = _strip_think_and_fences(content)
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            raise ValueError("json_not_object")
-        return parsed
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(url, headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                }, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+            debug["response_json"] = data
+
+            # Extract content
+            choices = data.get("choices") or []
+            if not choices:
+                raise ValueError("no_choices")
+            message = choices[0].get("message") or {}
+            content = message.get("content")
+            if isinstance(content, list):
+                # some providers return segmented content
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        parts.append(str(part.get("text", "")))
+                    elif isinstance(part, str):
+                        parts.append(part)
+                content = "\n".join(parts)
+            if not isinstance(content, str):
+                raise ValueError("invalid_content")
+            debug["response_raw_text"] = content
+            cleaned = _strip_think_and_fences(content)
+            debug["response_cleaned_text"] = cleaned
+            parsed = json.loads(cleaned)
+            if not isinstance(parsed, dict):
+                raise ValueError("json_not_object")
+            debug["parsed"] = parsed
+            debug["duration_ms"] = int((time.time() - started) * 1000)
+            self._last_debug = debug
+            return parsed
+        except Exception as e:
+            debug["error"] = str(e)
+            debug["duration_ms"] = int((time.time() - started) * 1000)
+            self._last_debug = debug
+            raise
 
     # -------------------- Delay decision --------------------
     def _fallback_delay(self, payload: Dict[str, Any], reason: str = "fallback") -> Dict[str, Any]:
@@ -280,12 +341,41 @@ class AIClient:
             "fallback_used": False,
         }
 
+    def _finalize_debug(self, mode: str, payload: Dict[str, Any], final_result: Dict[str, Any], fallback_reason: str = "") -> None:
+        dbg = getattr(self, "_last_debug", None) or {
+            "ts": time.time(),
+            "mode": mode,
+            "request": None,
+            "response_raw_text": None,
+            "response_cleaned_text": None,
+            "response_json": None,
+            "parsed": None,
+            "error": fallback_reason or None,
+            "duration_ms": None,
+        }
+        dbg["mode"] = mode
+        dbg["input_payload"] = payload
+        dbg["final_result"] = final_result
+        dbg["fallback_used"] = bool(final_result.get("fallback_used"))
+        dbg["fallback_reason"] = fallback_reason or final_result.get("fallback_reason")
+        # Keep raw response text size bounded for UI/storage sanity
+        for k in ("response_raw_text", "response_cleaned_text"):
+            v = dbg.get(k)
+            if isinstance(v, str) and len(v) > 20000:
+                dbg[k] = v[:20000] + "\n...[truncated]"
+        self._record_debug(dbg)
+
     async def decide_delay(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             raw = await self._call("delay", payload)
-            return self._validate_delay(raw, payload)
+            result = self._validate_delay(raw, payload)
+            self._finalize_debug("delay", payload, result)
+            return result
         except Exception as e:
-            return self._fallback_delay(payload, reason=str(e)[:120])
+            reason = str(e)[:200]
+            result = self._fallback_delay(payload, reason=reason)
+            self._finalize_debug("delay", payload, result, fallback_reason=reason)
+            return result
 
     # -------------------- Incident decision --------------------
     def _fallback_incident(self, payload: Dict[str, Any], reason: str = "fallback") -> Dict[str, Any]:
@@ -379,9 +469,14 @@ class AIClient:
     async def decide_incident(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             raw = await self._call("incident", payload)
-            return self._validate_incident(raw)
+            result = self._validate_incident(raw)
+            self._finalize_debug("incident", payload, result)
+            return result
         except Exception as e:
-            return self._fallback_incident(payload, reason=str(e)[:120])
+            reason = str(e)[:200]
+            result = self._fallback_incident(payload, reason=reason)
+            self._finalize_debug("incident", payload, result, fallback_reason=reason)
+            return result
 
     # -------------------- Grading --------------------
     def _fallback_grade(self, payload: Dict[str, Any], reason: str = "fallback") -> Dict[str, Any]:
@@ -606,6 +701,11 @@ class AIClient:
     async def grade_run(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             raw = await self._call("grading", payload)
-            return self._validate_grade(raw, payload)
+            result = self._validate_grade(raw, payload)
+            self._finalize_debug("grading", payload, result)
+            return result
         except Exception as e:
-            return self._fallback_grade(payload, reason=str(e)[:120])
+            reason = str(e)[:200]
+            result = self._fallback_grade(payload, reason=reason)
+            self._finalize_debug("grading", payload, result, fallback_reason=reason)
+            return result

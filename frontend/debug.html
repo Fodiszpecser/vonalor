@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VONALŐR — AI Debug</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <style>
+    .debug-wrap { padding: 12px; }
+    .debug-toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+    .debug-toolbar .spacer { flex:1; }
+    .debug-card { border:1px solid var(--line); background:#16191c; margin-bottom:10px; }
+    .debug-card-head { padding:10px; border-bottom:1px solid var(--line); display:flex; gap:10px; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; }
+    .debug-title { font-weight:800; color:#f0f0ea; }
+    .debug-meta { color:var(--muted); font-family:var(--mono); font-size:12px; }
+    .debug-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; padding:10px; }
+    .debug-block { border:1px solid var(--line); background:#101214; min-width:0; }
+    .debug-block h3 { margin:0; padding:8px 10px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); text-transform:uppercase; letter-spacing:.4px; }
+    .debug-pre { margin:0; padding:10px; white-space:pre-wrap; word-break:break-word; font-family:var(--mono); font-size:12px; line-height:1.4; max-height:360px; overflow:auto; color:#d7dbe0; }
+    .badge { display:inline-block; padding:2px 6px; border:1px solid var(--line-strong); font-size:11px; font-weight:700; }
+    .badge-ok { color:#9ad07f; border-color:#56724a; }
+    .badge-fallback { color:#ffcf6a; border-color:#8a6a2a; }
+    .badge-error { color:#ff9b9b; border-color:#8a3a3a; }
+    .debug-note { color:var(--muted); font-size:12px; margin-top:6px; }
+    @media (max-width: 900px){ .debug-grid{ grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title">VONALŐR — Fődiszpécser</div>
+        <div class="brand-sub">AI Debug (csak teszteléshez) / AI Debug (for testing)</div>
+      </div>
+      <div class="status-strip">
+        <div class="status-pill">
+          <span class="pill-label">Oldal / Page</span>
+          <span class="pill-value">/debug</span>
+        </div>
+        <div class="status-pill">
+          <span class="pill-label">AI hívások</span>
+          <span class="pill-value mono" id="dbgCount">0</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="debug-wrap">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>AI Debug</h2>
+          <div class="panel-meta" id="dbgStatus">—</div>
+        </div>
+
+        <div class="debug-toolbar">
+          <button class="btn btn-primary" id="btnRefresh">Frissítés / Refresh</button>
+          <button class="btn btn-secondary" id="btnAuto">Auto frissítés: KI</button>
+          <button class="btn btn-danger" id="btnClear">Napló törlése / Clear</button>
+          <a class="btn btn-secondary" href="/" style="text-decoration:none; display:inline-flex; align-items:center;">Vissza / Back</a>
+          <div class="spacer"></div>
+          <label class="muted" for="limitSel">Darab / Limit:</label>
+          <select id="limitSel" class="input" style="width:auto; min-width:90px;">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="40">40</option>
+            <option value="60">60</option>
+          </select>
+        </div>
+
+        <div class="debug-note">
+          Ez az oldal megmutatja, mit küldött a backend az AI-nak (request/body) és mit válaszolt (nyers + tisztított JSON + végső döntés). Az AI csak döntési kapuknál hívódik (50% késés ok után, incidens, értékelés).
+          <br>
+          This page shows what the backend sent to the AI (request/body) and what it replied (raw + cleaned + final decision). AI is only called on decision gates.
+        </div>
+      </div>
+
+      <div style="height:12px"></div>
+
+      <div id="events"></div>
+    </main>
+  </div>
+
+  <script src="/static/debug.js"></script>
+</body>
+</html>

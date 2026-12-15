@@ -62,17 +62,41 @@ end
 
 -- Read first available OMSI variable from a list of candidate names.
 -- Wrapped in pcall so missing variables/maps never throw.
+-- openOMSI exposes omsi.var(name) and omsi.str(name); keep legacy getVar fallback.
 local function read_var(candidates)
   if type(candidates) == "string" then candidates = { candidates } end
   for _, name in ipairs(candidates) do
+    -- openOMSI: omsi.var(name) first
     local ok, value = pcall(function()
-      if omsi and omsi.getVar then
-        return omsi.getVar(name)
+      if omsi and omsi.var then
+        return omsi.var(name)
       end
       return nil
     end)
     if ok and value ~= nil then
       return value, name
+    end
+
+    -- openOMSI: omsi.str(name) for string candidates
+    local ok2, value2 = pcall(function()
+      if omsi and omsi.str then
+        return omsi.str(name)
+      end
+      return nil
+    end)
+    if ok2 and value2 ~= nil then
+      return value2, name
+    end
+
+    -- Legacy fallback
+    local ok3, value3 = pcall(function()
+      if omsi and omsi.getVar then
+        return omsi.getVar(name)
+      end
+      return nil
+    end)
+    if ok3 and value3 ~= nil then
+      return value3, name
     end
   end
   return nil, nil
@@ -195,6 +219,18 @@ local function get_time_unix()
 end
 
 local function read_speed_kmh()
+  -- Native openOMSI helper (read-only), preferred when available.
+  local okSpeed, speedVal = pcall(function()
+    if omsi and omsi.speed then
+      return omsi.speed()
+    end
+    return nil
+  end)
+  if okSpeed then
+    local n = safe_number(speedVal)
+    if n ~= nil then return n end
+  end
+
   local v = read_number({
     "Velocity", "velocity", "Geschwindigkeit", "speed", "Speed", "v_kmh", "V_KMH"
   })
@@ -271,16 +307,53 @@ local function read_route()
   local s = read_string({
     "IBIS_line", "IBIS_Line", "IBIS_Linie", "Linie", "line", "Route", "route", "ActRoute", "schedule_line"
   })
-  return s or ""
+  if s and s ~= "" then return s end
+
+  -- Native openOMSI duty helper fallback (read-only).
+  local okDuty, duty = pcall(function()
+    if omsi and omsi.duty and omsi.duty.get then
+      return omsi.duty.get()
+    end
+    return nil
+  end)
+  if okDuty and type(duty) == "table" then
+    local line = duty.line or duty.Line or duty.route or duty.Route
+    local lineStr = safe_tostring(line):gsub("^%s*(.-)%s*$", "%1")
+    if lineStr ~= "" then return lineStr end
+  end
+
+  return ""
 end
 
 local function read_bus_type()
   local s = read_string({
     "Bus_Type", "bus_type", "Vehicle_Type", "vehicle_type", "omsi_bus_type", "model", "BusName"
   })
-  if s then return s end
-  -- Fallback: try a generic name variable
-  local s2 = read_string({ "IBIS_busstop_name" }) -- not bus type, ignore
+  if s and s ~= "" then return s end
+
+  -- Native openOMSI helpers (read-only) fallback.
+  local okVeh, veh = pcall(function()
+    if omsi and omsi.vehicle then
+      return omsi.vehicle()
+    end
+    return nil
+  end)
+  if okVeh then
+    local vehStr = safe_tostring(veh):gsub("^%s*(.-)%s*$", "%1")
+    if vehStr ~= "" then return vehStr end
+  end
+
+  local okModel, model = pcall(function()
+    if omsi and omsi.vehicle_model then
+      return omsi.vehicle_model()
+    end
+    return nil
+  end)
+  if okModel then
+    local modelStr = safe_tostring(model):gsub("^%s*(.-)%s*$", "%1")
+    if modelStr ~= "" then return modelStr end
+  end
+
   return ""
 end
 
@@ -289,7 +362,22 @@ local function read_current_stop()
     "IBIS_busstop_name", "IBIS_Busstop_Name", "Busstop_Name", "busstop_name",
     "current_stop", "Current_Stop", "stop_name", "halte_name", "Haltestelle"
   })
-  return s
+  if s and s ~= "" then return s end
+
+  -- Native openOMSI duty helper fallback (read-only).
+  local okDuty, duty = pcall(function()
+    if omsi and omsi.duty and omsi.duty.get then
+      return omsi.duty.get()
+    end
+    return nil
+  end)
+  if okDuty and type(duty) == "table" then
+    local stop = duty.terminus or duty.Terminus or duty.sign or duty.Sign or duty.destination or duty.Destination
+    local stopStr = safe_tostring(stop):gsub("^%s*(.-)%s*$", "%1")
+    if stopStr ~= "" then return stopStr end
+  end
+
+  return nil
 end
 
 local function read_next_stops(max_n)
@@ -392,10 +480,27 @@ end
 
 local function read_in_game_hour()
   local v = read_number({ "Time_Hour", "time_hour", "hour", "Hour" })
-  if v == nil then return nil end
-  v = math.floor(v)
-  if v < 0 or v > 23 then return nil end
-  return v
+  if v ~= nil then
+    v = math.floor(v)
+    if v >= 0 and v <= 23 then return v end
+  end
+
+  -- Native openOMSI world time fallback (read-only): seconds in day.
+  local okTime, t = pcall(function()
+    if omsi and omsi.world and omsi.world.time then
+      return omsi.world.time()
+    end
+    return nil
+  end)
+  if okTime then
+    local n = safe_number(t)
+    if n ~= nil then
+      local hour = math.floor((n % 86400) / 3600)
+      if hour >= 0 and hour <= 23 then return hour end
+    end
+  end
+
+  return nil
 end
 
 local function read_ambient_temp_c()
@@ -501,12 +606,20 @@ local function send_udp(payload)
   if not omsi or not omsi.send then
     return false, "omsi.send unavailable"
   end
+
+  -- openOMSI: try (host, port, payload) first.
   local ok, err = pcall(function()
-    -- openOMSI/OMSI scripting environments commonly expose omsi.send(host, port, data)
     omsi.send(UDP_HOST, UDP_PORT, payload)
   end)
   if ok then return true, nil end
-  return false, err
+
+  -- Fallback for environments exposing (port, payload).
+  local ok2, err2 = pcall(function()
+    omsi.send(UDP_PORT, payload)
+  end)
+  if ok2 then return true, nil end
+
+  return false, err2 or err
 end
 
 local function tick()

@@ -157,6 +157,11 @@ async def index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
+@app.get("/debug")
+async def debug_page() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "debug.html")
+
+
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
@@ -435,3 +440,26 @@ async def get_locale(lang: str) -> Dict[str, Any]:
 @app.get("/api/logs")
 async def get_logs() -> Dict[str, Any]:
     return {"ok": True, "events": list_events(limit=100), "grades": list_grades(limit=20), "incidents": list_incidents(limit=30)}
+
+
+@app.get("/api/debug/ai")
+async def get_ai_debug(limit: int = 20) -> Dict[str, Any]:
+    limit = max(1, min(limit, 60))
+    events = _ai().get_debug_events(limit=limit)
+    return {
+        "ok": True,
+        "count": len(events),
+        "events": events,
+        "config": {
+            "nvidia_model": config.get("nvidia_model"),
+            "nvidia_base_url": config.get("nvidia_base_url"),
+            "reasoning_effort": config.get("reasoning_effort"),
+            "app_lang": config.get("app_lang"),
+        },
+    }
+
+
+@app.post("/api/debug/ai/clear")
+async def clear_ai_debug() -> Dict[str, Any]:
+    _ai().clear_debug_events()
+    return {"ok": True}
