@@ -143,7 +143,12 @@ class TelemetryEngine:
         return t
 
     def _log(self, event_type: str, payload: Dict[str, Any]) -> None:
-        entry = {"ts": _now(), "type": event_type, "payload": payload}
+        tel = self.latest_raw or {}
+        gh = tel.get("in_game_hour")
+        game_time = None
+        if isinstance(gh, int) and 0 <= gh <= 23:
+            game_time = f"{gh:02d}:00:00"
+        entry = {"ts": _now(), "type": event_type, "payload": payload, "game_time": game_time}
         self.event_log.append(entry)
         if len(self.event_log) > self.max_log:
             self.event_log = self.event_log[-self.max_log :]

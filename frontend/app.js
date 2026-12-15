@@ -143,12 +143,16 @@
     setText('tabBtnSettings', t('tab_settings', 'Beállítások'));
     setText('tabBtnTelemetry', t('tab_telemetry', 'Telemetria'));
 
-    setText('lblRoute', t('label_route', 'Viszonylat'));
-    setText('lblBus', t('label_bus', 'Busz'));
-    setText('lblDelay', t('label_delay', 'Késés'));
+    setText('lblRoute', state.lang === 'en' ? 'Line / Route' : 'Viszonylat');
+    setText('lblBus', state.lang === 'en' ? 'Bus' : 'Busz');
+    setText('lblDelay', state.lang === 'en' ? 'Schedule delay' : 'Késés');
     setText('lblCompletion', t('label_completion', 'Útvonal %'));
-    setText('lblStop', t('label_current_stop', 'Aktuális megálló'));
+    setText('lblStop', (t('label_current_stop', 'Aktuális megálló') + ':'));
     setText('lblNextStops', t('label_next_stops', 'Következő megállók') + ':');
+    const lblGameTime = $('lblGameTime'); if (lblGameTime) lblGameTime.textContent = state.lang === 'en' ? 'Game time' : 'Játékidő';
+    const lblConn = $('lblConn'); if (lblConn) lblConn.textContent = state.lang === 'en' ? 'Connection' : 'Kapcsolat';
+    const hdrRem = $('hdrReminders'); if (hdrRem) hdrRem.textContent = state.lang === 'en' ? 'FUTÁR reminder' : 'FUTÁR emlékeztető';
+    const remHint = $('reminderHint'); if (remHint) remHint.textContent = state.lang === 'en' ? 'Click card to dismiss' : 'Kattints a kártyára az eltüntetéshez';
 
     setText('hdrDispatch', t('dispatch_title', 'Diszpécser / AI döntések'));
     setText('delayPromptTitle', t('delay_reason_title', 'Késés oka?'));
@@ -232,9 +236,17 @@
   // -------------------------
   // Rendering
   // -------------------------
+  function gameTimeLabel() {
+    const tel = state.snapshot?.telemetry || {};
+    return gameTimeDisplay(tel.in_game_hour);
+  }
+
   function renderConnection() {
     const snap = state.snapshot;
-    const udpOk = !!(snap?.connection?.last_packet_at && (Date.now() / 1000 - snap.connection.last_packet_at) < 10);
+    const last = snap?.connection?.last_packet_at;
+    const pkt = snap?.connection?.packet_count ?? 0;
+    // Use server snapshot freshness relative to local receipt is unavoidable for UDP status; do NOT show PC clock.
+    const udpOk = !!(last && ((Date.now() / 1000) - last) < 10);
     const udpText = udpOk ? t('status_live', 'ÉLŐ') : t('status_offline', 'NINCS JEL');
     const udpEl = $('udpStatus');
     udpEl.textContent = udpText;
@@ -244,12 +256,24 @@
     wsEl.textContent = state.wsConnected ? t('status_connected', 'Kapcsolódva') : t('status_disconnected', 'Nincs kapcsolat');
     wsEl.className = 'pill-value ' + (state.wsConnected ? 'ok' : 'bad');
 
-    const last = snap?.connection?.last_packet_at;
-    const pkt = snap?.connection?.packet_count ?? 0;
-    setText('lastPacketMeta', last ? `UDP #${pkt} @ ${fmtTime(last)}` : (state.lang === 'en' ? 'No UDP packet yet' : 'Még nincs UDP csomag'));
-    setText('telemetryMeta', last ? `#${pkt} @ ${fmtDateTime(last)}` : '—');
-  }
+    const connEl = $('valConn');
+    if (connEl) {
+      if (!state.wsConnected) {
+        connEl.textContent = state.lang === 'en' ? 'OFFLINE' : 'OFFLINE';
+        connEl.className = 'metric-value conn-bad';
+      } else if (udpOk) {
+        connEl.textContent = state.lang === 'en' ? 'ONLINE' : 'ONLINE';
+        connEl.className = 'metric-value conn-ok';
+      } else {
+        connEl.textContent = state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL';
+        connEl.className = 'metric-value conn-warn';
+      }
+    }
 
+    const gt = gameTimeLabel();
+    setText('lastPacketMeta', last ? `UDP #${pkt} | ${state.lang === 'en' ? 'Game time' : 'Játékidő'} ${gt}` : (state.lang === 'en' ? 'No UDP packet yet' : 'Még nincs UDP csomag'));
+    setText('telemetryMeta', last ? `UDP #${pkt} | ${state.lang === 'en' ? 'Game time' : 'Játékidő'} ${gt}` : '—');
+  }
   function renderTelemetryBar() {
     const tel = state.snapshot?.telemetry || {};
     const route = (tel.route || '').trim() || '—';
@@ -270,26 +294,63 @@
       delaySec < -60 ? 'delay-early' : 'delay-ok'
     );
 
+    const gameTimeEl = $('valGameTime');
+    if (gameTimeEl) gameTimeEl.textContent = gameTimeDisplay(tel.in_game_hour);
     setText('valCompletion', completion === null ? '—' : `${Math.round(completion)}%`);
     setText('valStop', stop);
     setText('valNextStops', nextStops.length ? nextStops.join(' → ') : '—');
 
     // datalist for custom stop
     const dl = $('nextStopsDatalist');
-    dl.innerHTML = nextStops.map(s => `<option value="${escapeHtml(s)}"></option>`).join('');
+    if (dl) dl.innerHTML = nextStops.map(s => `<option value="${escapeHtml(s)}"></option>`).join('');
+  }
+
+  async function dismissReminder(reminderId) {
+    if (!reminderId) return;
+    state.dismissedReminderIds.add(reminderId);
+    if (state.snapshot && Array.isArray(state.snapshot.reminders)) {
+      state.snapshot.reminders = state.snapshot.reminders.filter(r => r.id !== reminderId);
+      renderReminders();
+    }
+    try {
+      await api('/api/reminder/dismiss', {
+        method: 'POST',
+        body: JSON.stringify({ id: reminderId }),
+      });
+    } catch (e) {
+      console.warn('Reminder dismiss failed:', e.message);
+    }
   }
 
   function renderReminders() {
-    const reminders = state.snapshot?.reminders || [];
+    const reminders = (state.snapshot?.reminders || []).filter(r => r && r.id && !state.dismissedReminderIds.has(r.id));
     const panel = $('reminderPanel');
-    const banner = $('reminderBanner');
+    const cards = $('reminderCards');
+    if (!panel || !cards) return;
     if (!reminders.length) {
       panel.style.display = 'none';
-      banner.textContent = '';
+      cards.innerHTML = '';
       return;
     }
     panel.style.display = '';
-    banner.textContent = reminders.map(r => r.message).join('  |  ');
+    cards.innerHTML = reminders.map((r) => {
+      const title = r.title || (r.id === 'lights_reminder' ? (state.lang === 'en' ? 'Lights' : 'Világítás') : (state.lang === 'en' ? 'Heating / AC' : 'Fűtés / klíma'));
+      const msg = r.message || '';
+      return `
+        <button class="reminder-card" data-reminder-id="${escapeHtml(r.id)}" type="button">
+          <div class="reminder-card-top">
+            <span class="reminder-card-badge">FUTÁR</span>
+            <span class="reminder-card-title">${escapeHtml(title)}</span>
+            <span class="reminder-card-close">X</span>
+          </div>
+          <div class="reminder-card-msg">${escapeHtml(msg)}</div>
+          <div class="reminder-card-hint">${escapeHtml(state.lang === 'en' ? 'Click to dismiss' : 'Kattints az eltüntetéshez')}</div>
+        </button>`;
+    }).join('');
+
+    qsa('.reminder-card', cards).forEach((btn) => {
+      btn.addEventListener('click', () => dismissReminder(btn.dataset.reminderId));
+    });
   }
 
   function renderDelayPrompt() {
@@ -385,8 +446,9 @@
       container.innerHTML = `<div class="muted" id="logEmpty">${escapeHtml(t('log_empty', 'Még nincs naplóbejegyzés.'))}</div>`;
       return;
     }
+    const fallbackGameTime = gameTimeLabel();
     container.innerHTML = log.map(entry => {
-      const ts = fmtTime(entry.ts);
+      const ts = entry.game_time || fallbackGameTime || '--:--:--';
       const type = String(entry.type || 'event');
       const payload = entry.payload || {};
       const msg = formatLogMessage(type, payload);
@@ -644,10 +706,9 @@
   }
 
   function addLocalNotice(message) {
-    // Add to local in-memory log view by synthesizing into snapshot event_log for immediate feedback
     if (!state.snapshot) return;
     state.snapshot.event_log = state.snapshot.event_log || [];
-    state.snapshot.event_log.push({ ts: Date.now() / 1000, type: 'notice', payload: { message } });
+    state.snapshot.event_log.push({ ts: (state.snapshot.ts || 0), game_time: gameTimeLabel(), type: 'notice', payload: { message } });
     if (state.snapshot.event_log.length > 200) state.snapshot.event_log = state.snapshot.event_log.slice(-200);
     renderLog();
   }
@@ -912,6 +973,27 @@
     if (tabName === 'settings') { /* keep form */ }
   }
 
+
+  // -------------------------
+  // Bring-to-front (OBU panels/popups)
+  // -------------------------
+  function bringToFront(el) {
+    if (!el) return;
+    state.topZIndex += 1;
+    el.style.zIndex = String(state.topZIndex);
+    el.classList.add('is-front');
+    // remove marker from others (visual only)
+    qsa('.focus-panel.is-front').forEach((node) => { if (node !== el) node.classList.remove('is-front'); });
+  }
+
+  function initFocusPanels() {
+    qsa('.focus-panel').forEach((el) => {
+      el.addEventListener('mousedown', () => bringToFront(el));
+      el.addEventListener('touchstart', () => bringToFront(el), { passive: true });
+      el.addEventListener('focusin', () => bringToFront(el));
+      el.addEventListener('click', () => bringToFront(el));
+    });
+  }
   function bindEvents() {
     // Tabs
     qsa('.tab-btn').forEach(btn => {
@@ -972,21 +1054,12 @@
     });
   }
 
-  function startClock() {
-    const tick = () => {
-      const d = new Date();
-      setText('clockNow', d.toLocaleTimeString('hu-HU', { hour12: false }));
-    };
-    tick();
-    setInterval(tick, 1000);
-  }
-
   // -------------------------
   // Init
   // -------------------------
   async function init() {
     bindEvents();
-    startClock();
+    initFocusPanels();
     await loadLocales();
     await loadConfig().catch(() => {
       // fallback defaults

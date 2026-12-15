@@ -147,24 +147,25 @@ class AIClient:
                 return base + (
                     " Task: issue an immediate operational directive for a driver-reported incident/breakdown. "
                     "Analyze the driver's exact report/message together with live telemetry and driver history, then decide the safest and most operationally appropriate action. "
-                    "Return JSON with keys: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
+                    "Return JSON with keys: directive ('CONTINUE_SERVICE'|'STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                     "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
-                    "Use STOP_NOW for safety-critical failures (e.g. brake/steering/fire/smoke/severe crash). "
-                    "cancels_route must be true when the route/trip cannot continue normally. "
+                    "Weigh actual safety/operability against minor/non-critical faults. Do NOT default to route cancellation or terminus unload for minor issues. "
+                    "For minor/low-priority or non-blocking faults where safe operation can continue, use directive='CONTINUE_SERVICE', cancels_route=false, action_button_label='OK', and a realistic dispatch message like: 'Control: received, not a priority. Continue service, technicians will check at end of day.' "
+                    "Reserve STOP_NOW / NEXT_STOP / END_OF_ROUTE / RETURN_TO_DEPOT_NOW for real safety risks, immobilization, or operational necessity based on the message and telemetry. "
                     "Write dispatch_message like a real control-center radio call: short, direct, operational."
                 )
             return base + (
                 " Feladat: a sofőr bejelentése/incidensüzenete, az élő telemetria és a sofőr előélete alapján hozd meg a legjobb üzemeltetési döntést. "
                 "A sofőr pontos üzenetét (incident_type/custom_incident/note) és a jármű valós helyzetét/telemetriáját együtt értékeld; ne előre meghatározott kulcsszó-szabályból dönts. "
-                "Adj vissza JSON-t ezekkel a kulcsokkal: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
+                "Mérlegeld a tényleges biztonsági/üzemeltetési kockázatot a kisebb, nem kritikus hibákkal szemben. Ne legyen alapértelmezett a járattörlés vagy a végállomási kiállás, ha a hiba nem indokolja. "
+                "Adj vissza JSON-t ezekkel a kulcsokkal: directive ('CONTINUE_SERVICE'|'STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                 "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
-                "A directive a helyzethez illeszkedjen: STOP_NOW / NEXT_STOP / END_OF_ROUTE / END_OF_DAY / RETURN_TO_DEPOT_NOW / CUSTOM. "
-                "Biztonságkritikus helyzetnél (pl. fék/kormány/tűz/füst/súlyos baleset/robbanás/szivárgás) STOP_NOW legyen. "
-                "A cancels_route legyen true, ha a járat/útvonal normálisan nem folytatható. "
+                "Kisebb, alacsony prioritású, nem blokkoló hiba esetén, ha a biztonságos továbbközlekedés lehetséges: directive='CONTINUE_SERVICE', cancels_route=false, action_button_label='Rendben', "
+                "és valósághű magyar diszpécseri szöveg, pl.: \"Központ: vettem, nem prioritás. Folytassa a járatot, nap végén a szerelők megnézik.\" "
+                "A STOP_NOW / NEXT_STOP / END_OF_ROUTE / RETURN_TO_DEPOT_NOW csak valós biztonsági kockázat, mozgásképtelenség vagy üzemeltetési szükség esetén legyen, a bejelentés és a telemetria alapján. "
                 "A dispatch_message úgy szóljon, mint egy valós magyar BKK/Volán diszpécseri TETRA rádióüzenet: rövid, közvetlen, hivatalos, önöző. "
-                "Ne használj robotikus sablonokat (tilos pl.: 'Incidens bejelentés érkezett (CUSTOM).', 'Biztosítsd a járművet/utasokat, majd kövesd a diszpécseri utasítást.'). "
-                "Példa súlyos hibánál: \"Központ a járművezetőnek: azonnal álljon meg biztonságos helyen, áramtalanítson, és haladéktalanul szállítsa le az utasokat! Tűzoltóság/műszaki mentés értesítve, a járat törölve.\" "
-                "Példa kisebb, de kiállást igénylő hibánál: \"Központ: vettem. A járatot vigye végig a végállomásig, ott utasleszállítás után álljon ki garázsmenetben a telephelyre.\""
+                "Ne használj robotikus sablonokat (tilos pl.: 'Incidens bejelentés érkezett (CUSTOM).', 'Biztosítsd a járművet/utasokat...'). "
+                "Példa súlyos hibánál: \"Központ a járművezetőnek: azonnal álljon meg biztonságos helyen, áramtalanítson, és haladéktalanul szállítsa le az utasokat! Tűzoltóság/műszaki mentés értesítve, a járat törölve.\""
             )
 
         # grading
@@ -429,7 +430,7 @@ class AIClient:
         has_severe_keyword = any(k in text_blob for k in severe_keywords)
         is_severe = incident_type in {"CRASH", "BREAKDOWN"} or has_severe_keyword
 
-        if is_severe:
+        if is_severe or incident_type == "CRASH":
             directive = "STOP_NOW"
             directive_text_hu = "Álljon meg AZONNAL"
             directive_text_en = "Stop IMMEDIATELY"
@@ -438,7 +439,7 @@ class AIClient:
             cancels = True
             msg_hu = "Központ a járművezetőnek: azonnal álljon meg biztonságos helyen, áramtalanítson, és haladéktalanul szállítsa le az utasokat! Tűzoltóság/műszaki mentés értesítve, a járat törölve."
             msg_en = "Control to driver: stop immediately in a safe location, de-energize the vehicle, and disembark passengers now. Emergency/maintenance response notified. Trip cancelled."
-        elif incident_type in {"DOOR_FAILURE", "ELECTRONICS_FAILURE"}:
+        elif incident_type == "DOOR_FAILURE":
             directive = "NEXT_STOP"
             directive_text_hu = "Következő megállóban kiállás"
             directive_text_en = "Pull out at next stop"
@@ -447,8 +448,35 @@ class AIClient:
             cancels = True
             msg_hu = "Központ: vettem. A következő megállóban álljon ki, utasokat szállítsa le, ajtókat zárja. A járat innen nem közlekedik tovább, garázsmenetben a telephelyre."
             msg_en = "Control: received. Pull out at the next stop, disembark passengers, close doors. Trip terminated, proceed to depot out of service."
+        elif incident_type in {"CUSTOM", "ELECTRONICS_FAILURE"} and not has_severe_keyword:
+            # Minor/non-critical report with no severe safety keywords: continue service.
+            directive = "CONTINUE_SERVICE"
+            directive_text_hu = "Folytassa a menetet"
+            directive_text_en = "Continue service"
+            action_hu = "Rendben"
+            action_en = "OK"
+            cancels = False
+            msg_hu = "Központ: vettem, nem prioritás. Folytassa a járatot, nap végén a szerelők megnézik."
+            msg_en = "Control: received, not a priority. Continue service, technicians will check at end of day."
+        elif incident_type == "ROUTE_CLOSED":
+            directive = "END_OF_ROUTE"
+            directive_text_hu = "Végállomásig közlekedik, utána kiáll"
+            directive_text_en = "Run to terminus, then pull out"
+            action_hu = "Telephelyen"
+            action_en = "At depot"
+            cancels = True
+            msg_hu = "Központ: vettem. A járatot vigye végig a végállomásig, ott utasleszállítás után álljon ki garázsmenetben a telephelyre."
+            msg_en = "Control: received. Continue to the terminus, disembark passengers there, then proceed to depot out of service."
+        elif incident_type == "BREAKDOWN":
+            directive = "NEXT_STOP"
+            directive_text_hu = "Következő megállóban kiállás"
+            directive_text_en = "Pull out at next stop"
+            action_hu = "Telephelyen"
+            action_en = "At depot"
+            cancels = True
+            msg_hu = "Központ: vettem. A következő megállóban álljon ki, utasokat szállítsa le. A járat innen nem közlekedik tovább, műszaki átvizsgálás szükséges."
+            msg_en = "Control: received. Pull out at the next stop and disembark passengers. Trip terminated pending technical inspection."
         else:
-            # Includes CUSTOM (non-severe), ROUTE_CLOSED, and any other non-critical reports
             directive = "END_OF_ROUTE"
             directive_text_hu = "Végállomásig közlekedik, utána kiáll"
             directive_text_en = "Run to terminus, then pull out"
@@ -471,13 +499,14 @@ class AIClient:
     def _validate_incident(self, result: Dict[str, Any]) -> Dict[str, Any]:
         # AI-first: when the API call succeeds, use the model's decision as-is (schema-validated only).
         directive = str(result.get("directive", "")).upper().strip()
-        allowed = {"STOP_NOW", "NEXT_STOP", "END_OF_ROUTE", "END_OF_DAY", "RETURN_TO_DEPOT_NOW", "CUSTOM"}
+        allowed = {"CONTINUE_SERVICE", "STOP_NOW", "NEXT_STOP", "END_OF_ROUTE", "END_OF_DAY", "RETURN_TO_DEPOT_NOW", "CUSTOM"}
         if directive not in allowed:
             raise ValueError("bad_directive")
 
         directive_text = str(result.get("directive_text") or "").strip()
         if not directive_text:
             defaults_hu = {
+                "CONTINUE_SERVICE": "Folytassa a menetet",
                 "STOP_NOW": "Álljon meg AZONNAL",
                 "NEXT_STOP": "Következő megállóban álljon meg",
                 "END_OF_ROUTE": "Menjen végig, majd leállás",
@@ -486,6 +515,7 @@ class AIClient:
                 "CUSTOM": "Egyedi utasítás",
             }
             defaults_en = {
+                "CONTINUE_SERVICE": "Continue service",
                 "STOP_NOW": "Stop IMMEDIATELY",
                 "NEXT_STOP": "Stop at next stop",
                 "END_OF_ROUTE": "Finish route, then stop",
