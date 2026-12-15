@@ -176,6 +176,18 @@ async def get_config() -> Dict[str, Any]:
     return {"ok": True, "config": public_config(config)}
 
 
+@app.post("/api/reminder/dismiss")
+async def dismiss_reminder(payload: Dict[str, Any]) -> Dict[str, Any]:
+    reminder_id = str((payload or {}).get("id") or "").strip()
+    if not reminder_id:
+        raise HTTPException(status_code=400, detail="missing_reminder_id")
+    eng = _engine()
+    async with eng.lock:
+        result = eng.dismiss_reminder(reminder_id)
+    await eng.broadcast_snapshot()
+    return {"ok": True, **result}
+
+
 @app.post("/api/config")
 async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
     global config

@@ -86,9 +86,14 @@ class TelemetryEngine:
         self.last_dispatch: Optional[Dict[str, Any]] = None
         self.pending_delay_decision: Optional[Dict[str, Any]] = None
 
-        # reminders (local, throttled)
+        # reminders (local, shown once per bus-start/condition, dismissible)
         self.active_reminders: List[Dict[str, str]] = []
-        self._reminder_last_sent: Dict[str, float] = {}
+        self._reminder_last_sent: Dict[str, float] = {}  # kept for compatibility/log throttling metadata
+        self.dismissed_reminder_ids: Set[str] = set()
+        self.emitted_reminder_ids: Set[str] = set()
+        self.bus_started: bool = False
+        self._bus_start_cycle: int = 0
+        self._last_bus_start_ts: Optional[float] = None
 
         # metrics
         self.metrics: Dict[str, Any] = self._fresh_metrics()
@@ -238,6 +243,9 @@ class TelemetryEngine:
         self.pending_delay_decision = None
         self.active_reminders = []
         self._reminder_last_sent = {}
+        self.dismissed_reminder_ids = set()
+        self.emitted_reminder_ids = set()
+        self.bus_started = False
         self.metrics = self._fresh_metrics()
         self._prev_speed_kmh = None
         self._prev_ts = None
@@ -389,38 +397,114 @@ class TelemetryEngine:
         return events
 
     def _compute_reminders(self, tel: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Compute FUTÁR-style reminders.
+
+        Rules:
+        - Emit once per bus-start/condition cycle (no repeat on every packet).
+        - Dismissed reminders stay dismissed until the next detected bus start.
+        """
         reminders: List[Dict[str, str]] = []
         hour = tel.get("in_game_hour")
         temp = tel.get("ambient_temp_c")
         lang = self.config.get("app_lang", "hu")
+        bus_active = bool(self._is_bus_started(tel))
+        if not bus_active:
+            return reminders
+
         if isinstance(hour, int) and (hour >= 19 or hour <= 5):
             reminders.append({
-                "id": "lights",
-                "severity": "info",
+                "id": "lights_reminder",
+                "severity": "warning",
+                "title": "Világítás" if lang == "hu" else "Lights",
                 "message": "Ne felejtsd el a világítást!" if lang == "hu" else "Don't forget your lights!",
             })
         if isinstance(temp, (int, float)) and float(temp) <= 5.0:
             reminders.append({
-                "id": "heating",
-                "severity": "info",
+                "id": "climate_reminder",
+                "severity": "warning",
+                "title": "Fűtés / klíma" if lang == "hu" else "Heating / AC",
                 "message": "Ne felejtsd el a fűtést / klímát!" if lang == "hu" else "Don't forget heating / AC!",
             })
         return reminders
 
-    def _maybe_emit_reminder_logs(self, reminders: List[Dict[str, str]]) -> None:
-        now = _now()
-        active_ids = {r["id"] for r in reminders}
-        # log when a reminder becomes active (throttled)
-        for r in reminders:
-            rid = r["id"]
-            last = self._reminder_last_sent.get(rid, 0.0)
-            if now - last > 300:  # 5 minutes throttle
-                self._reminder_last_sent[rid] = now
-                self._log("reminder", {"id": rid, "message": r["message"]})
-        # clean stale throttle markers (not required, but harmless)
-        for rid in list(self._reminder_last_sent.keys()):
-            if rid not in active_ids and now - self._reminder_last_sent.get(rid, 0) > 600:
-                self._reminder_last_sent.pop(rid, None)
+    def _is_bus_started(self, tel: Dict[str, Any]) -> bool:
+        """Detect active/started bus state from telemetry (best-effort, read-only)."""
+        speed = float(tel.get("speed_kmh") or 0.0)
+        electrics_ok = tel.get("electrics_ok")
+        route = str(tel.get("route") or "").strip()
+        current_stop = str(tel.get("current_stop") or "").strip()
+        has_context = bool(route or current_stop or tel.get("next_stops"))
+        if speed >= 1.5:
+            return True
+        if electrics_ok is True and has_context:
+            return True
+        if has_context and speed > 0.2:
+            return True
+        return False
+
+    def _update_bus_start_state(self, tel: Dict[str, Any]) -> bool:
+        """Returns True when a new bus-start cycle is detected."""
+        started_now = self._is_bus_started(tel)
+        prev = self.bus_started
+        # New cycle when we transition from inactive -> active
+        if started_now and not prev:
+            self.bus_started = True
+            self._bus_start_cycle += 1
+            self._last_bus_start_ts = _now()
+            # New bus start means reminders can appear again
+            self.dismissed_reminder_ids.clear()
+            self.emitted_reminder_ids.clear()
+            self._log("bus_start_detected", {
+                "cycle": self._bus_start_cycle,
+                "route": tel.get("route"),
+                "speed_kmh": tel.get("speed_kmh"),
+            })
+            return True
+
+        # Keep started flag true while active; reset to false when clearly idle.
+        if not started_now:
+            # Only mark idle when essentially stopped and no movement context suggests active driving.
+            speed = float(tel.get("speed_kmh") or 0.0)
+            if speed < 0.5:
+                self.bus_started = False
+        else:
+            self.bus_started = True
+        return False
+
+    def _refresh_active_reminders(self, tel: Dict[str, Any]) -> List[Dict[str, str]]:
+        candidates = self._compute_reminders(tel)
+        active: List[Dict[str, str]] = []
+        for reminder in candidates:
+            rid = str(reminder.get("id") or "").strip()
+            if not rid:
+                continue
+            if rid in self.dismissed_reminder_ids:
+                continue
+            # Emit once per cycle/condition activation. If it was emitted before and not dismissed,
+            # keep it active (so it can still be shown) but do not log again.
+            if rid not in self.emitted_reminder_ids:
+                self.emitted_reminder_ids.add(rid)
+                self._reminder_last_sent[rid] = _now()
+                self._log("reminder", {
+                    "id": rid,
+                    "title": reminder.get("title"),
+                    "message": reminder.get("message"),
+                    "bus_start_cycle": self._bus_start_cycle,
+                })
+            active.append(reminder)
+        self.active_reminders = active
+        return active
+
+    def dismiss_reminder(self, reminder_id: str) -> Dict[str, Any]:
+        rid = str(reminder_id or "").strip()
+        if not rid:
+            return {"ok": False, "dismissed": False, "reason": "missing_id"}
+        self.dismissed_reminder_ids.add(rid)
+        before = len(self.active_reminders)
+        self.active_reminders = [r for r in self.active_reminders if str(r.get("id")) != rid]
+        removed = before != len(self.active_reminders)
+        self._log("reminder_dismissed", {"id": rid, "removed_active": removed, "bus_start_cycle": self._bus_start_cycle})
+        return {"ok": True, "dismissed": True, "id": rid, "removed_active": removed}
 
     async def handle_packet(self, raw: Any, addr: Any = None) -> None:
         tel = self._normalize_packet(raw)
@@ -439,8 +523,9 @@ class TelemetryEngine:
                 if ev.get("kind") in {"early_departure", "speeding", "hard_brake", "high_lateral_g"}:
                     self._log("metric", ev)
 
-            self.active_reminders = self._compute_reminders(tel)
-            self._maybe_emit_reminder_logs(self.active_reminders)
+            # Bus-start detection + FUTÁR-style one-shot reminders (dismissible)
+            self._update_bus_start_state(tel)
+            self._refresh_active_reminders(tel)
 
             # 50% delay trigger
             delay_sec = tel.get("delay_sec")

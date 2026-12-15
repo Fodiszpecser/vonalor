@@ -16,6 +16,8 @@
     wsConnected: false,
     reconnectTimer: null,
     lastFlashAt: 0,
+    topZIndex: 20,
+    dismissedReminderIds: new Set(),
     pending: {
       delayReason: false,
       customStop: false,
@@ -24,6 +26,7 @@
       resolve: false,
       settings: false,
       profileReset: false,
+      reminderDismiss: false,
     },
   };
 

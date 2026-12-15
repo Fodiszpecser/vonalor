@@ -146,6 +146,7 @@ class AIClient:
             if lang == "en":
                 return base + (
                     " Task: issue an immediate operational directive for a driver-reported incident/breakdown. "
+                    "Analyze the driver's exact report/message together with live telemetry and driver history, then decide the safest and most operationally appropriate action. "
                     "Return JSON with keys: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                     "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
                     "Use STOP_NOW for safety-critical failures (e.g. brake/steering/fire/smoke/severe crash). "
@@ -153,10 +154,12 @@ class AIClient:
                     "Write dispatch_message like a real control-center radio call: short, direct, operational."
                 )
             return base + (
-                " Feladat: adj azonnali üzemeltetési utasítást a sofőr által jelentett incidensre/műszaki hibára. "
+                " Feladat: a sofőr bejelentése/incidensüzenete, az élő telemetria és a sofőr előélete alapján hozd meg a legjobb üzemeltetési döntést. "
+                "A sofőr pontos üzenetét (incident_type/custom_incident/note) és a jármű valós helyzetét/telemetriáját együtt értékeld; ne előre meghatározott kulcsszó-szabályból dönts. "
                 "Adj vissza JSON-t ezekkel a kulcsokkal: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                 "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
-                "STOP_NOW kötelező biztonságkritikus hiba esetén (pl. fék/kormány/tűz/füst/súlyos baleset/robbanás/szivárgás). "
+                "A directive a helyzethez illeszkedjen: STOP_NOW / NEXT_STOP / END_OF_ROUTE / END_OF_DAY / RETURN_TO_DEPOT_NOW / CUSTOM. "
+                "Biztonságkritikus helyzetnél (pl. fék/kormány/tűz/füst/súlyos baleset/robbanás/szivárgás) STOP_NOW legyen. "
                 "A cancels_route legyen true, ha a járat/útvonal normálisan nem folytatható. "
                 "A dispatch_message úgy szóljon, mint egy valós magyar BKK/Volán diszpécseri TETRA rádióüzenet: rövid, közvetlen, hivatalos, önöző. "
                 "Ne használj robotikus sablonokat (tilos pl.: 'Incidens bejelentés érkezett (CUSTOM).', 'Biztosítsd a járművet/utasokat, majd kövesd a diszpécseri utasítást.'). "
@@ -466,13 +469,14 @@ class AIClient:
         }
 
     def _validate_incident(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        # AI-first: when the API call succeeds, use the model's decision as-is (schema-validated only).
         directive = str(result.get("directive", "")).upper().strip()
         allowed = {"STOP_NOW", "NEXT_STOP", "END_OF_ROUTE", "END_OF_DAY", "RETURN_TO_DEPOT_NOW", "CUSTOM"}
         if directive not in allowed:
             raise ValueError("bad_directive")
+
         directive_text = str(result.get("directive_text") or "").strip()
         if not directive_text:
-            # fill from locale-neutral default
             defaults_hu = {
                 "STOP_NOW": "Álljon meg AZONNAL",
                 "NEXT_STOP": "Következő megállóban álljon meg",
@@ -481,12 +485,22 @@ class AIClient:
                 "RETURN_TO_DEPOT_NOW": "Azonnal telephelyre",
                 "CUSTOM": "Egyedi utasítás",
             }
-            directive_text = defaults_hu.get(directive, directive)
+            defaults_en = {
+                "STOP_NOW": "Stop IMMEDIATELY",
+                "NEXT_STOP": "Stop at next stop",
+                "END_OF_ROUTE": "Finish route, then stop",
+                "END_OF_DAY": "End of day",
+                "RETURN_TO_DEPOT_NOW": "Return to depot now",
+                "CUSTOM": "Custom directive",
+            }
+            directive_text = (defaults_en if self._lang == "en" else defaults_hu).get(directive, directive)
+
         action_label = str(result.get("action_button_label") or "").strip() or ("Telephelyen" if self._lang == "hu" else "At depot")
         cancels_route = bool(result.get("cancels_route", True))
         msg = str(result.get("dispatch_message") or "").strip()
         if not msg:
             raise ValueError("missing_message")
+
         return {
             "directive": directive,
             "directive_text": directive_text[:120],
