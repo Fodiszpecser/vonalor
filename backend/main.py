@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, Set
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .ai_client import AIClient
+from .config import BASE_DIR, load_config, public_config, save_config
+from .models import (
+    ConfigUpdateRequest,
+    CustomStopRequest,
+    DelayReasonRequest,
+    GradeRequest,
+    IncidentRequest,
+    ProfileResetRequest,
+    WarningResolveRequest,
+)
+from .profile_store import (
+    ensure_profile,
+    init_db,
+    list_events,
+    list_grades,
+    list_incidents,
+    load_profile,
+    log_event,
+    log_incident,
+    reset_profile,
+    save_grade,
+    update_profile_with_grade,
+)
+from .telemetry_engine import TelemetryEngine
+
+app = FastAPI(title="Vonalőr by Fődiszpécser", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+
+class WSManager:
+    def __init__(self) -> None:
+        self.clients: Set[WebSocket] = set()
+        self.lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self.lock:
+            self.clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self.lock:
+            self.clients.discard(ws)
+
+    async def broadcast(self, message: Dict[str, Any]) -> None:
+        data = json.dumps(message, ensure_ascii=False)
+        async with self.lock:
+            clients = list(self.clients)
+        dead: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_text(data)
+            except Exception:
+                dead.append(ws)
+        if dead:
+            async with self.lock:
+                for ws in dead:
+                    self.clients.discard(ws)
+
+
+ws_manager = WSManager()
+config: Dict[str, Any] = {}
+ai_client: AIClient | None = None
+engine: TelemetryEngine | None = None
+_udp_task_started = False
+
+
+async def broadcast_event(event_type: str, payload: Dict[str, Any]) -> None:
+    # All WS messages include a top-level type for easy client handling
+    msg = {"type": event_type, "payload": payload, "ts": time.time()}
+    # For snapshot messages, also merge snapshot at top-level for convenience
+    if event_type == "snapshot" and isinstance(payload, dict):
+        # payload already has type/snapshot fields
+        merged = dict(payload)
+        merged.setdefault("type", "snapshot")
+        await ws_manager.broadcast(merged)
+        return
+    # also include common top-level fields when present
+    for k in ("trip_id", "question", "options", "message"):
+        if isinstance(payload, dict) and k in payload:
+            msg[k] = payload[k]
+    await ws_manager.broadcast(msg)
+
+
+def _engine() -> TelemetryEngine:
+    assert engine is not None
+    return engine
+
+
+def _ai() -> AIClient:
+    assert ai_client is not None
+    return ai_client
+
+
+def _log(event_type: str, payload: Dict[str, Any]) -> None:
+    try:
+        log_event(event_type, payload)
+    except Exception:
+        pass
+
+
+async def _periodic_tick() -> None:
+    while True:
+        try:
+            if engine is not None:
+                await engine.tick()
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    global config, ai_client, engine, _udp_task_started
+    config = load_config()
+    init_db()
+    ensure_profile()
+    ai_client = AIClient(config)
+    engine = TelemetryEngine(config=config, on_broadcast=broadcast_event, on_log=_log)
+    await engine.start_udp()
+    if not _udp_task_started:
+        asyncio.create_task(_periodic_tick())
+        _udp_task_started = True
+    _log("server_started", {"port": config.get("port"), "udp_port": config.get("udp_port")})
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    if engine is not None:
+        await engine.stop_udp()
+
+
+# -------------------- Static frontend --------------------
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+# -------------------- API --------------------
+@app.get("/api/health")
+async def health() -> Dict[str, Any]:
+    return {"ok": True, "app": "Vonalőr by Fődiszpécser", "ts": time.time()}
+
+
+@app.get("/api/config")
+async def get_config() -> Dict[str, Any]:
+    return {"ok": True, "config": public_config(config)}
+
+
+@app.post("/api/config")
+async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
+    global config
+    current = dict(config)
+    data = req.model_dump(exclude_none=True)
+    # handle masked key: empty string means keep existing
+    if "nvidia_api_key" in data:
+        if data["nvidia_api_key"] == "":
+            data.pop("nvidia_api_key")
+        else:
+            current["nvidia_api_key"] = data["nvidia_api_key"]
+            data.pop("nvidia_api_key", None)
+    # thresholds merge
+    if "thresholds" in data and isinstance(data["thresholds"], dict):
+        current_thresholds = dict(current.get("thresholds") or {})
+        current_thresholds.update(data["thresholds"])
+        current["thresholds"] = current_thresholds
+        data.pop("thresholds")
+    current.update(data)
+    config = save_config(current)
+    _ai().update_config(config)
+    _engine().update_config(config)
+
+    # If UDP port changed, restart UDP listener
+    # (Simple approach: always safe to restart)
+    try:
+        await _engine().stop_udp()
+        await _engine().start_udp()
+    except Exception:
+        # if restart fails (e.g. port busy), keep running with previous state
+        pass
+
+    _log("config_updated", {"keys": list(req.model_dump(exclude_none=True).keys())})
+    await _engine().broadcast_snapshot()
+    return {"ok": True, "config": public_config(config)}
+
+
+@app.get("/api/state")
+async def get_state() -> Dict[str, Any]:
+    return {"ok": True, "state": _engine().get_snapshot()}
+
+
+@app.get("/api/profile")
+async def get_profile() -> Dict[str, Any]:
+    profile = load_profile()
+    grades = list_grades(limit=20)
+    incidents = list_incidents(limit=30)
+    return {"ok": True, "profile": profile, "grades": grades, "incidents": incidents}
+
+
+@app.post("/api/profile/reset")
+async def post_profile_reset(req: ProfileResetRequest) -> Dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="confirm_required")
+    profile = reset_profile()
+    _log("profile_reset", {})
+    await _engine().broadcast("profile_reset", {"profile": profile})
+    await _engine().broadcast_snapshot()
+    return {"ok": True, "profile": profile}
+
+
+@app.post("/api/delay/reason")
+async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
+    eng = _engine()
+    async with eng.lock:
+        if not eng.awaiting_delay_reason:
+            # idempotent: if already decided, return last
+            if eng.pending_delay_decision:
+                return {"ok": True, "decision": eng.pending_delay_decision, "note": "already_processed"}
+            raise HTTPException(status_code=409, detail="not_awaiting_delay_reason")
+        context = eng.mark_delay_reason(req.reason)
+
+    # Call AI outside lock
+    payload = {
+        "route": context.get("route"),
+        "bus_type": context.get("bus_type"),
+        "delay_sec": context.get("delay_sec"),
+        "scheduled_runtime_sec": context.get("scheduled_runtime_sec"),
+        "tour_completion_pct": (eng.latest_raw or {}).get("tour_completion_pct"),
+        "next_stops": (eng.latest_raw or {}).get("next_stops") or [],
+        "delay_reason": req.reason,
+        "driver_profile": load_profile(),
+        "metrics": eng.metrics,
+        "language": config.get("app_lang", "hu"),
+    }
+    decision = await _ai().decide_delay(payload)
+
+    async with eng.lock:
+        # Only apply if still same trip and no newer decision
+        eng.apply_delay_decision(decision)
+    _log("delay_decision", {"reason": req.reason, "decision": decision, "trip_id": eng.trip_id})
+    await eng.broadcast_snapshot()
+    return {"ok": True, "decision": decision}
+
+
+@app.post("/api/delay/custom-stop")
+async def post_delay_custom_stop(req: CustomStopRequest) -> Dict[str, Any]:
+    eng = _engine()
+    async with eng.lock:
+        if not eng.pending_delay_decision:
+            raise HTTPException(status_code=409, detail="no_pending_delay_decision")
+        # allow setting even if awaiting_custom_stop was false; it's a local correction (no AI call)
+        result = eng.set_custom_stop(req.target_stop)
+    _log("delay_custom_stop", result)
+    await eng.broadcast_snapshot()
+    return {"ok": True, **result}
+
+
+@app.post("/api/incident")
+async def post_incident(req: IncidentRequest) -> Dict[str, Any]:
+    eng = _engine()
+    incident = req.model_dump()
+    # Build payload for AI
+    payload = {
+        "incident_type": incident.get("incident_type"),
+        "custom_incident": incident.get("custom_incident", ""),
+        "note": incident.get("note", ""),
+        "telemetry": eng.latest_raw,
+        "trip": eng.trip_summary(),
+        "driver_profile": load_profile(),
+        "language": config.get("app_lang", "hu"),
+    }
+    decision = await _ai().decide_incident(payload)
+    async with eng.lock:
+        warning = eng.apply_incident_decision(incident, decision)
+        trip_id = eng.trip_id
+    # persist incident
+    try:
+        log_incident(
+            trip_id=trip_id,
+            incident_type=str(incident.get("incident_type")),
+            note=str(incident.get("note") or incident.get("custom_incident") or ""),
+            directive=str(decision.get("directive") or ""),
+            payload={"incident": incident, "decision": decision, "telemetry": eng.latest_raw},
+        )
+    except Exception:
+        pass
+    _log("incident_decision", {"incident": incident, "decision": decision, "trip_id": trip_id})
+    await eng.broadcast_snapshot()
+    return {"ok": True, "decision": decision, "warning": warning}
+
+
+async def _run_grade(reason: str, eng: TelemetryEngine) -> Dict[str, Any]:
+    # snapshot under lock
+    async with eng.lock:
+        trip = eng.trip_summary()
+        metrics = dict(eng.metrics)
+        warning = eng.active_warning
+        trip_id = eng.trip_id
+        # include active warning in summary for grading context
+        trip["active_warning_at_grade"] = warning
+
+    incidents = list_incidents(limit=50)
+    # filter to current trip when possible
+    trip_incidents = [i for i in incidents if i.get("trip_id") == trip_id]
+    recent_incidents = trip_incidents[:10] if trip_incidents else incidents[:5]
+
+    payload = {
+        "reason": reason,
+        "trip": trip,
+        "metrics": metrics,
+        "thresholds": config.get("thresholds", {}),
+        "driver_profile": load_profile(),
+        "recent_incidents": recent_incidents,
+        "language": config.get("app_lang", "hu"),
+        # explicit note to model (also enforced in prompt)
+        "critical_rule": "Do NOT evaluate or penalize stop dwell time / megállóhelyi állásidő.",
+    }
+    grade = await _ai().grade_run(payload)
+
+    # Save grade + update profile
+    try:
+        save_grade(trip_id=trip_id, grade=grade)
+    except Exception:
+        pass
+    try:
+        updated_profile = update_profile_with_grade(grade, trip, recent_incidents)
+    except Exception:
+        updated_profile = load_profile()
+
+    _log("grade_completed", {"reason": reason, "trip_id": trip_id, "score": grade.get("score")})
+    result = {"grade": grade, "profile": updated_profile, "trip_id": trip_id}
+    return result
+
+
+@app.post("/api/warning/resolve")
+async def post_warning_resolve(req: WarningResolveRequest) -> Dict[str, Any]:
+    eng = _engine()
+    async with eng.lock:
+        warning = eng.active_warning
+        if not warning:
+            # nothing to resolve; be idempotent
+            return {"ok": True, "resolved": False, "message": "no_active_warning"}
+        cancels_route = bool(warning.get("cancels_route")) or (warning.get("decision") in {"SHORT_TURN", "CANCEL_AND_WAIT"})
+        resolved = eng.resolve_warning()
+        trip_id = resolved.get("trip_id")
+
+    grade_result = None
+    if cancels_route:
+        # automatic grading when route is cancelled/aborted
+        grade_result = await _run_grade(reason="auto_cancelled_route", eng=eng)
+        async with eng.lock:
+            # reset trip counters/state for next route
+            eng.mark_trip_graded()
+        await eng.broadcast("grade_result", {"type": "grade_result", **grade_result, "auto": True})
+    _log("warning_resolved_api", {"trip_id": trip_id, "cancels_route": cancels_route, "action": req.action})
+    await eng.broadcast_snapshot()
+    return {"ok": True, "resolved": True, "cancels_route": cancels_route, "grade": grade_result}
+
+
+@app.post("/api/shift/grade")
+async def post_shift_grade(req: GradeRequest) -> Dict[str, Any]:
+    eng = _engine()
+    grade_result = await _run_grade(reason=req.reason or "manual", eng=eng)
+    async with eng.lock:
+        eng.mark_trip_graded()
+    await eng.broadcast("grade_result", {"type": "grade_result", **grade_result, "auto": False})
+    await eng.broadcast_snapshot()
+    return {"ok": True, **grade_result}
+
+
+# -------------------- WebSocket --------------------
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws_manager.connect(ws)
+    try:
+        # send immediate snapshot
+        if engine is not None:
+            await ws.send_text(json.dumps(engine.get_snapshot(), ensure_ascii=False))
+        # keep alive; we don't require client messages, but accept them
+        while True:
+            try:
+                msg = await ws.receive_text()
+                # optional ping/pong or client hello
+                if msg:
+                    try:
+                        data = json.loads(msg)
+                        if isinstance(data, dict) and data.get("type") == "ping":
+                            await ws.send_text(json.dumps({"type": "pong", "ts": time.time()}, ensure_ascii=False))
+                    except Exception:
+                        # ignore non-json
+                        pass
+            except WebSocketDisconnect:
+                break
+            except Exception:
+                # continue listening; small sleep prevents tight loop on weird states
+                await asyncio.sleep(0.1)
+    finally:
+        await ws_manager.disconnect(ws)
+
+
+# Convenience: serve locales for frontend (optional)
+@app.get("/api/locales/{lang}")
+async def get_locale(lang: str) -> Dict[str, Any]:
+    lang_code = "en" if lang.lower() == "en" else "hu"
+    path = BASE_DIR / "backend" / "locales" / f"{lang_code}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="locale_not_found")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/logs")
+async def get_logs() -> Dict[str, Any]:
+    return {"ok": True, "events": list_events(limit=100), "grades": list_grades(limit=20), "incidents": list_incidents(limit=30)}

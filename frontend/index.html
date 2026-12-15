@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VONALŐR — Fődiszpécser</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title">VONALŐR — Fődiszpécser</div>
+        <div class="brand-sub" id="brandSub">Vonalőr by Fődiszpécser</div>
+      </div>
+      <div class="status-strip">
+        <div class="status-pill" id="pillOmsi">
+          <span class="pill-label">OMSI / UDP</span>
+          <span class="pill-value" id="udpStatus">NINCS JEL</span>
+        </div>
+        <div class="status-pill" id="pillWs">
+          <span class="pill-label">WS</span>
+          <span class="pill-value" id="wsStatus">Nincs kapcsolat</span>
+        </div>
+        <div class="status-pill small">
+          <span class="pill-label" id="labelClock">Idő</span>
+          <span class="pill-value mono" id="clockNow">--:--:--</span>
+        </div>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Fő navigáció">
+      <button class="tab-btn active" data-tab="terminal" id="tabBtnTerminal">Terminál</button>
+      <button class="tab-btn" data-tab="profile" id="tabBtnProfile">Sofőr akta</button>
+      <button class="tab-btn" data-tab="settings" id="tabBtnSettings">Beállítások</button>
+      <button class="tab-btn" data-tab="telemetry" id="tabBtnTelemetry">Telemetria</button>
+    </nav>
+
+    <main class="main">
+      <!-- TERMINAL TAB -->
+      <section class="tab-panel active" id="tab-terminal">
+        <div class="panel-grid">
+          <div class="panel span-2">
+            <div class="panel-header">
+              <h2 id="hdrTerminal">Terminál</h2>
+              <div class="panel-meta mono" id="lastPacketMeta">—</div>
+            </div>
+            <div class="telemetry-bar">
+              <div class="metric">
+                <div class="metric-label" id="lblRoute">Viszonylat</div>
+                <div class="metric-value mono" id="valRoute">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label" id="lblBus">Busz</div>
+                <div class="metric-value" id="valBus">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label" id="lblDelay">Késés</div>
+                <div class="metric-value mono" id="valDelay">+00:00</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label" id="lblCompletion">Útvonal %</div>
+                <div class="metric-value mono" id="valCompletion">0%</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label" id="lblStop">Aktuális megálló</div>
+                <div class="metric-value" id="valStop">—</div>
+              </div>
+            </div>
+            <div class="subline">
+              <span class="subline-label" id="lblNextStops">Következő megállók:</span>
+              <span class="subline-value mono" id="valNextStops">—</span>
+            </div>
+          </div>
+
+          <div class="panel span-2" id="reminderPanel" style="display:none;">
+            <div class="reminder-banner" id="reminderBanner"></div>
+          </div>
+
+          <div class="panel span-2">
+            <div class="panel-header">
+              <h2 id="hdrDispatch">Diszpécser / AI döntések</h2>
+              <div class="panel-meta" id="dispatchMeta">—</div>
+            </div>
+
+            <div id="delayPromptBox" class="action-box hidden" aria-live="polite">
+              <div class="action-box-title" id="delayPromptTitle">Késés oka?</div>
+              <div class="action-box-body">
+                <p class="muted" id="delayPromptText">50%+ késés észlelve. Válaszd ki a késés okát.</p>
+                <div class="button-row">
+                  <button class="btn btn-primary" id="btnReasonTraffic">Forgalom</button>
+                  <button class="btn btn-primary" id="btnReasonSlow">Lassú haladás</button>
+                </div>
+                <p class="muted small-note" id="delayPromptWaiting">Várakozás a sofőr válaszára...</p>
+              </div>
+            </div>
+
+            <div id="customStopBox" class="action-box hidden">
+              <div class="action-box-title" id="customStopTitle">Válassz egy megállót!</div>
+              <div class="action-box-body">
+                <p class="muted" id="customStopText">Az AI nem tudott biztos fordulómegállót választani. Add meg kézzel (nem indul új AI hívás).</p>
+                <div class="form-row wrap">
+                  <input type="text" id="customStopInput" class="input" list="nextStopsDatalist" placeholder="Írd be vagy válaszd ki a megállót" />
+                  <datalist id="nextStopsDatalist"></datalist>
+                  <button class="btn btn-primary" id="btnSaveCustomStop">Megálló mentése</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="dispatchDecisionBox" class="dispatch-box">
+              <div class="muted" id="dispatchEmpty">Nincs aktív üzenet.</div>
+              <div id="dispatchContent" class="hidden">
+                <div class="dispatch-grid">
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblDecision">Döntés</div>
+                    <div class="field-value" id="valDecision">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblSaveable">Még menthető</div>
+                    <div class="field-value" id="valSaveable">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblTargetStop">Cél megálló</div>
+                    <div class="field-value" id="valTargetStop">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblAction">Művelet</div>
+                    <div class="field-value" id="valActionLabel">—</div>
+                  </div>
+                </div>
+                <div class="dispatch-message">
+                  <div class="field-label" id="lblDispatchMsg">Üzenet</div>
+                  <div class="message-text" id="valDispatchMessage">—</div>
+                </div>
+                <div class="button-row" id="warningActionRow" style="display:none;">
+                  <button class="btn btn-danger" id="btnResolveWarning">Új járat</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 id="hdrIncident">Esemény / incidens bejelentése</h2>
+            </div>
+            <div class="incident-grid">
+              <button class="btn btn-secondary incident-btn" data-incident="BREAKDOWN" id="btnIncBreakdown">Műszaki hiba</button>
+              <button class="btn btn-secondary incident-btn" data-incident="DOOR_FAILURE" id="btnIncDoor">Ajtóhiba</button>
+              <button class="btn btn-secondary incident-btn" data-incident="ELECTRONICS_FAILURE" id="btnIncElec">Elektronikai hiba</button>
+              <button class="btn btn-secondary incident-btn" data-incident="CRASH" id="btnIncCrash">Baleset</button>
+              <button class="btn btn-secondary incident-btn" data-incident="ROUTE_CLOSED" id="btnIncRouteClosed">Útlezárás</button>
+            </div>
+            <div class="form-stack">
+              <label class="field-label" for="customIncidentText" id="lblCustomIncident">Egyedi bejelentés</label>
+              <textarea id="customIncidentText" class="input textarea" rows="2" placeholder="Egyedi incidens rövid leírása"></textarea>
+              <label class="field-label" for="incidentNote" id="lblIncidentNote">Megjegyzés</label>
+              <textarea id="incidentNote" class="input textarea" rows="2" placeholder="Megjegyzés (opcionális)"></textarea>
+              <div class="button-row wrap">
+                <button class="btn btn-warning" id="btnSendCustomIncident">Egyedi bejelentés küldése</button>
+                <button class="btn btn-danger" id="btnEndShift">Műszak vége / Értékelés</button>
+              </div>
+              <div class="muted small-note" id="incidentHint">Az AI csak bejelentéskor / döntési kapunál hívódik. Nincs folyamatos AI hívás.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 id="hdrLog">Eseménynapló</h2>
+              <button class="btn btn-small btn-secondary" id="btnClearLogView">Nézet frissítése</button>
+            </div>
+            <div class="log-list" id="eventLog">
+              <div class="muted" id="logEmpty">Még nincs naplóbejegyzés.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PROFILE TAB -->
+      <section class="tab-panel" id="tab-profile">
+        <div class="panel-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 id="hdrProfile">Sofőr akta</h2>
+              <div class="button-row">
+                <button class="btn btn-secondary btn-small" id="btnRefreshProfile">Frissítés</button>
+                <button class="btn btn-danger btn-small" id="btnResetProfile">Sofőr akta törlése</button>
+              </div>
+            </div>
+            <div class="profile-summary">
+              <div class="summary-row"><span class="summary-label" id="lblOverall">Összesített értékelés</span><span class="summary-value" id="profileOverall">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblRuns">Értékelt menetek</span><span class="summary-value mono" id="profileRuns">0</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblAvgScore">Átlagpontszám</span><span class="summary-value mono" id="profileAvg">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblLastUpdate">Utolsó frissítés</span><span class="summary-value mono" id="profileUpdated">—</span></div>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblRecurring">Visszatérő hibák</div>
+              <ul class="plain-list" id="profileRecurring"></ul>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblStrengths">Erősségek</div>
+              <ul class="plain-list" id="profileStrengths"></ul>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblDriverNote">Ellenőri megjegyzés</div>
+              <div class="message-text" id="profileNote">—</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 id="hdrGrades">Korábbi értékelések</h2>
+            </div>
+            <div id="gradesList" class="grades-list">
+              <div class="muted" id="gradesEmpty">Még nincs értékelés.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="panel-grid">
+          <div class="panel span-2">
+            <div class="panel-header">
+              <h2 id="hdrSettings">Beállítások</h2>
+              <div class="muted small-note" id="settingsStatus">—</div>
+            </div>
+            <form id="settingsForm" class="settings-form" autocomplete="off">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label class="field-label" for="cfgApiKey" id="lblApiKey">NVIDIA API kulcs</label>
+                  <input type="password" id="cfgApiKey" class="input" placeholder="Hagyd üresen a meglévő kulcs megtartásához" />
+                  <div class="muted small-note" id="apiKeyStatus">Nincs kulcs beállítva</div>
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgBaseUrl" id="lblBaseUrl">NVIDIA Base URL</label>
+                  <input type="text" id="cfgBaseUrl" class="input" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgModel" id="lblModel">Modell</label>
+                  <input type="text" id="cfgModel" class="input" placeholder="moonshotai/kimi-k3.1-pro" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgReasoning" id="lblReasoning">Reasoning effort (üres = kikapcsolva)</label>
+                  <input type="text" id="cfgReasoning" class="input" placeholder="low / medium / high / üres" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgLang" id="lblLang">Nyelv</label>
+                  <select id="cfgLang" class="input">
+                    <option value="hu">Magyar (hu)</option>
+                    <option value="en">English (en)</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgUdpPort" id="lblUdpPort">UDP port</label>
+                  <input type="number" id="cfgUdpPort" class="input" min="1" max="65535" />
+                </div>
+              </div>
+
+              <div class="settings-subhdr" id="hdrThresholds">Küszöbértékek</div>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label class="field-label" for="cfgEarly" id="lblEarly">Korai indulás küszöb (mp, negatív)</label>
+                  <input type="number" id="cfgEarly" class="input" step="1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHardBrake" id="lblHardBrake">Erős fékezés (m/s²)</label>
+                  <input type="number" id="cfgHardBrake" class="input" step="0.1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHardAccel" id="lblHardAccel">Erős gyorsítás (m/s²)</label>
+                  <input type="number" id="cfgHardAccel" class="input" step="0.1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHighLatG" id="lblHighLatG">Nagy oldalg-erő (g)</label>
+                  <input type="number" id="cfgHighLatG" class="input" step="0.01" />
+                </div>
+              </div>
+
+              <div class="button-row">
+                <button type="submit" class="btn btn-primary" id="btnSaveSettings">Mentés</button>
+              </div>
+              <p class="muted small-note" id="settingsNote">
+                Az API kulcsot a <code>.env</code> fájlba vagy ide mentsd. A kulcsot a backend a <code>data/config.json</code>-ba menti (helyi használatra). A repo-ba ne commitold a <code>.env</code>-et.
+              </p>
+
+              <div class="settings-subhdr" id="hdrDanger">Sofőr akta</div>
+              <div class="button-row">
+                <button type="button" class="btn btn-danger" id="btnResetProfileSettings">Sofőr akta törlése</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TELEMETRY TAB -->
+      <section class="tab-panel" id="tab-telemetry">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 id="hdrTelemetry">Élő telemetria (utolsó UDP csomag)</h2>
+            <div class="panel-meta mono" id="telemetryMeta">—</div>
+          </div>
+          <pre class="json-view" id="telemetryJson">Még nem érkezett telemetria.</pre>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-left mono">VONALŐR / FUTÁR-STYLE TERMINAL</div>
+      <div class="footer-right muted" id="footerHint">Tablet / LAN használatra. Nincs hang. Nincs folyamatos AI hívás.</div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
