@@ -43,6 +43,29 @@ def _mask_debug_key(key: str) -> str:
     return key[:6] + "..." + key[-4:]
 
 
+def _format_ai_error(e: Exception) -> str:
+    """Return a clear diagnostic fallback_reason for AI call failures."""
+    if isinstance(e, httpx.TimeoutException):
+        return "Timeout after 25s"
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code if e.response is not None else "?"
+        text = ""
+        try:
+            text = (e.response.text or "")[:160] if e.response is not None else ""
+        except Exception:
+            text = ""
+        detail = f"HTTP {status}"
+        if text:
+            detail += f": {text}"
+        return detail
+    if isinstance(e, json.JSONDecodeError):
+        return f"JSON parse error: {e.msg}"
+    msg = str(e).strip()
+    if msg == "missing_api_key":
+        return "API key missing/placeholder"
+    return msg[:200] or e.__class__.__name__
+
+
 def _normalize_next_stops(next_stops: Any) -> List[str]:
     if not isinstance(next_stops, list):
         return []
@@ -90,8 +113,8 @@ class AIClient:
             )
         else:
             base = (
-                "Te vagy a Fődiszpécser / szigorú forgalmi ellenőr (BKK/Volán stílus), a műveleti főnök. "
-                "Kemény, tárgyilagos, biztonság-első és megalkuvást nem tűrő vagy. Nincs dicséret, nincs mellébeszélés. "
+                "Te a BKK/Volán forgalmi szolgálat vezető diszpécsere (Központ) vagy. "
+                "Tömör, határozott, biztonság-első, rádiós stílusban kommunikálsz. Önözés, nincs mellébeszélés, nincs dicséret. "
                 "KIZÁRÓLAG érvényes JSON-t adj vissza. Nincs markdown, nincs extra szöveg."
             )
 
@@ -103,7 +126,8 @@ class AIClient:
                     "Return JSON with keys: saveable (boolean), decision ('CONTINUE'|'SHORT_TURN'|'CANCEL_AND_WAIT'), "
                     "target_stop (string or null), require_user_stop_choice (boolean), action_button_label (string), dispatch_message (string). "
                     "If you cannot confidently pick a valid turnaround stop from the provided next stops, set require_user_stop_choice=true and target_stop=null. "
-                    "action_button_label should be short (e.g. 'New trip' / 'At depot') when relevant."
+                    "action_button_label should be short (e.g. 'New trip' / 'At depot') when relevant. "
+                    "Write dispatch_message like a real control-center radio call: short, direct, operational."
                 )
             return base + (
                 " Feladat: döntsd el, mi legyen, ha a busz legalább 50%-os késésben van. "
@@ -111,7 +135,11 @@ class AIClient:
                 "Adj vissza JSON-t ezekkel a kulcsokkal: saveable (boolean), decision ('CONTINUE'|'SHORT_TURN'|'CANCEL_AND_WAIT'), "
                 "target_stop (string vagy null), require_user_stop_choice (boolean), action_button_label (string), dispatch_message (string). "
                 "Ha nem tudsz biztosan érvényes fordulómegállót választani a megadott következő megállók közül, állítsd require_user_stop_choice=true és target_stop=null. "
-                "Az action_button_label legyen rövid (pl. 'Új járat' / 'Telephelyen'), ha releváns."
+                "Az action_button_label legyen rövid (pl. 'Új járat' / 'Telephelyen'), ha releváns. "
+                "A dispatch_message úgy szóljon, mint egy valós magyar BKK/Volán diszpécseri TETRA rádióüzenet: rövid, közvetlen, hivatalos, önöző. "
+                "Ne használj robotikus sablonokat (tilos pl.: 'Incidens bejelentés érkezett...', 'Biztosítsd a járművet/utasokat...'). "
+                "Példa hangnem visszafordításnál: \"Központ: a késés már nem hozható be. A(z) [megálló] megállóig közlekedik, ott utasleszállítás, visszafordulás, a jelenlegi járat törölve.\" "
+                "Példa hangnem folytatásnál: \"Központ: vettem, folytassa az útvonalát. A késést ne növelje, menetrend szerint haladjon tovább.\""
             )
 
         if mode == "incident":
@@ -121,14 +149,19 @@ class AIClient:
                     "Return JSON with keys: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                     "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
                     "Use STOP_NOW for safety-critical failures (e.g. brake/steering/fire/smoke/severe crash). "
-                    "cancels_route must be true when the route/trip cannot continue normally."
+                    "cancels_route must be true when the route/trip cannot continue normally. "
+                    "Write dispatch_message like a real control-center radio call: short, direct, operational."
                 )
             return base + (
                 " Feladat: adj azonnali üzemeltetési utasítást a sofőr által jelentett incidensre/műszaki hibára. "
                 "Adj vissza JSON-t ezekkel a kulcsokkal: directive ('STOP_NOW'|'NEXT_STOP'|'END_OF_ROUTE'|'END_OF_DAY'|'RETURN_TO_DEPOT_NOW'|'CUSTOM'), "
                 "directive_text (string), action_button_label (string), cancels_route (boolean), dispatch_message (string). "
-                "STOP_NOW kötelező biztonságkritikus hiba esetén (pl. fék/kormány/tűz/füst/súlyos baleset). "
-                "A cancels_route legyen true, ha a járat/útvonal normálisan nem folytatható."
+                "STOP_NOW kötelező biztonságkritikus hiba esetén (pl. fék/kormány/tűz/füst/súlyos baleset/robbanás/szivárgás). "
+                "A cancels_route legyen true, ha a járat/útvonal normálisan nem folytatható. "
+                "A dispatch_message úgy szóljon, mint egy valós magyar BKK/Volán diszpécseri TETRA rádióüzenet: rövid, közvetlen, hivatalos, önöző. "
+                "Ne használj robotikus sablonokat (tilos pl.: 'Incidens bejelentés érkezett (CUSTOM).', 'Biztosítsd a járművet/utasokat, majd kövesd a diszpécseri utasítást.'). "
+                "Példa súlyos hibánál: \"Központ a járművezetőnek: azonnal álljon meg biztonságos helyen, áramtalanítson, és haladéktalanul szállítsa le az utasokat! Tűzoltóság/műszaki mentés értesítve, a járat törölve.\" "
+                "Példa kisebb, de kiállást igénylő hibánál: \"Központ: vettem. A járatot vigye végig a végállomásig, ott utasleszállítás után álljon ki garázsmenetben a telephelyre.\""
             )
 
         # grading
@@ -206,7 +239,7 @@ class AIClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=12.0) as client:
+            async with httpx.AsyncClient(timeout=25.0) as client:
                 resp = await client.post(url, headers={
                     "Authorization": f"Bearer {api_key}",
                     "Accept": "application/json",
@@ -244,7 +277,7 @@ class AIClient:
             self._last_debug = debug
             return parsed
         except Exception as e:
-            debug["error"] = str(e)
+            debug["error"] = _format_ai_error(e)
             debug["duration_ms"] = int((time.time() - started) * 1000)
             self._last_debug = debug
             raise
@@ -259,6 +292,7 @@ class AIClient:
         ratio = (delay_sec / scheduled) if scheduled > 0 else 0
         severe = ratio >= 0.8 or delay_sec >= 900
         target = next_stops[0] if next_stops else None
+
         if severe and target:
             decision = "SHORT_TURN"
             require_choice = False
@@ -273,20 +307,20 @@ class AIClient:
 
         if lang == "en":
             if decision == "SHORT_TURN":
-                msg = f"50%+ delay detected ({int(delay_sec)}s). Cause: {delay_reason}. Turn around at '{target}' and resume service on return leg. No padding, recover the timetable."
+                msg = f"Control: delay is unrecoverable. Run to {target}, disembark passengers there, short-turn, current trip cancelled."
             elif decision == "CANCEL_AND_WAIT":
-                msg = f"50%+ delay detected ({int(delay_sec)}s). Cause: {delay_reason}. No valid next stop available for auto short-turn. Choose a stop; hold/cancel as instructed by dispatch."
+                msg = "Control: delay is unrecoverable and no valid short-turn stop is available. Select a stop manually and await dispatch instructions."
             else:
-                msg = f"50%+ delay detected ({int(delay_sec)}s). Cause: {delay_reason}. Continue, but stop driving slowly and stop bleeding time. Further delay will trigger cancellation/short-turn."
-            action = "New trip" if decision in ("SHORT_TURN", "CANCEL_AND_WAIT") else "Acknowledge"
+                msg = "Control: continue on route. Keep to timetable, no further time loss."
+            action = "New trip" if decision in ("SHORT_TURN", "CANCEL_AND_WAIT") else "Continue"
         else:
-            cause_hu = "Forgalom" if delay_reason == "TRAFFIC" else "Lassú haladás"
+            cause_note = "forgalmi ok miatt" if delay_reason == "TRAFFIC" else "a menetidő-túllépés miatt"
             if decision == "SHORT_TURN":
-                msg = f"50%+ késés ({int(delay_sec)} mp). Ok: {cause_hu}. Fordulj vissza itt: '{target}', majd visszaútban vedd fel a menetrendet. Nincs lazítás, időt kell hozni."
+                msg = f"Központ: a késés {cause_note} már nem hozható be. A(z) {target} megállóig közlekedik, ott utasleszállítás, visszafordulás, a jelenlegi járat törölve."
             elif decision == "CANCEL_AND_WAIT":
-                msg = f"50%+ késés ({int(delay_sec)} mp). Ok: {cause_hu}. Nincs érvényes következő megálló az automatikus forduláshoz. Válassz megállót; a járat törlés/várakozás diszpécseri utasítás szerint."
+                msg = f"Központ: a késés {cause_note} már nem hozható be. Érvényes fordulómegálló nem áll rendelkezésre, válasszon megállót, majd várja a további utasítást."
             else:
-                msg = f"50%+ késés ({int(delay_sec)} mp). Ok: {cause_hu}. Folytasd, de nincs több lassú haladás/idővesztés. További csúszásnál fordulás vagy járattörlés lesz."
+                msg = "Központ: vettem, folytassa az útvonalát. A késést ne növelje, menetrend szerint haladjon tovább."
             action = "Új járat" if decision in ("SHORT_TURN", "CANCEL_AND_WAIT") else "Tovább"
 
         return {
@@ -372,7 +406,7 @@ class AIClient:
             self._finalize_debug("delay", payload, result)
             return result
         except Exception as e:
-            reason = str(e)[:200]
+            reason = _format_ai_error(e)
             result = self._fallback_delay(payload, reason=reason)
             self._finalize_debug("delay", payload, result, fallback_reason=reason)
             return result
@@ -384,53 +418,49 @@ class AIClient:
         custom = str(payload.get("custom_incident") or "").strip()
         note = str(payload.get("note") or "").strip()
         text_blob = f"{incident_type} {custom} {note}".lower()
-        critical_keywords = ["brake", "fék", "steering", "kormány", "fire", "tűz", "smoke", "füst", "collision", "ütköz", "crash", "baleset", "door", "ajtó"]
-        stop_now = any(k in text_blob for k in ["brake", "fék", "steering", "kormány", "fire", "tűz", "smoke", "füst"]) or incident_type == "CRASH"
-        if incident_type in {"DOOR_FAILURE", "ELECTRONICS_FAILURE"}:
-            directive = "NEXT_STOP"
-            cancels = True
-        elif incident_type == "ROUTE_CLOSED":
-            directive = "END_OF_ROUTE"
-            cancels = True
-        elif stop_now:
-            directive = "STOP_NOW"
-            cancels = True
-        elif incident_type == "BREAKDOWN":
-            directive = "NEXT_STOP"
-            cancels = True
-        else:
-            # custom: be conservative
-            directive = "NEXT_STOP" if any(k in text_blob for k in critical_keywords) else "END_OF_ROUTE"
-            cancels = True
 
-        if lang == "en":
-            labels = {
-                "STOP_NOW": "Stop IMMEDIATELY",
-                "NEXT_STOP": "Stop at next stop",
-                "END_OF_ROUTE": "Finish route, then stop",
-                "END_OF_DAY": "End of day",
-                "RETURN_TO_DEPOT_NOW": "Return to depot now",
-                "CUSTOM": "Custom directive",
-            }
-            action = "At depot" if directive in {"STOP_NOW", "RETURN_TO_DEPOT_NOW"} else "New trip"
-            msg = f"Incident report received ({incident_type}). {labels.get(directive, directive)}. Secure vehicle/passengers and follow dispatch instructions."
+        severe_keywords = [
+            "robban", "explod", "tűz", "tuz", "fire", "füst", "fust", "smoke",
+            "fék", "fek", "brake", "kormány", "kormany", "steering", "szivárg", "szivarg", "leak",
+        ]
+        has_severe_keyword = any(k in text_blob for k in severe_keywords)
+        is_severe = incident_type in {"CRASH", "BREAKDOWN"} or has_severe_keyword
+
+        if is_severe:
+            directive = "STOP_NOW"
+            directive_text_hu = "Álljon meg AZONNAL"
+            directive_text_en = "Stop IMMEDIATELY"
+            action_hu = "Műszak lezárása"
+            action_en = "End shift"
+            cancels = True
+            msg_hu = "Központ a járművezetőnek: azonnal álljon meg biztonságos helyen, áramtalanítson, és haladéktalanul szállítsa le az utasokat! Tűzoltóság/műszaki mentés értesítve, a járat törölve."
+            msg_en = "Control to driver: stop immediately in a safe location, de-energize the vehicle, and disembark passengers now. Emergency/maintenance response notified. Trip cancelled."
+        elif incident_type in {"DOOR_FAILURE", "ELECTRONICS_FAILURE"}:
+            directive = "NEXT_STOP"
+            directive_text_hu = "Következő megállóban kiállás"
+            directive_text_en = "Pull out at next stop"
+            action_hu = "Telephelyen"
+            action_en = "At depot"
+            cancels = True
+            msg_hu = "Központ: vettem. A következő megállóban álljon ki, utasokat szállítsa le, ajtókat zárja. A járat innen nem közlekedik tovább, garázsmenetben a telephelyre."
+            msg_en = "Control: received. Pull out at the next stop, disembark passengers, close doors. Trip terminated, proceed to depot out of service."
         else:
-            labels = {
-                "STOP_NOW": "Álljon meg AZONNAL",
-                "NEXT_STOP": "Következő megállóban álljon meg",
-                "END_OF_ROUTE": "Menjen végig, majd leállás",
-                "END_OF_DAY": "Napi menet vége",
-                "RETURN_TO_DEPOT_NOW": "Azonnal telephelyre",
-                "CUSTOM": "Egyedi utasítás",
-            }
-            action = "Telephelyen" if directive in {"STOP_NOW", "RETURN_TO_DEPOT_NOW"} else "Új járat"
-            msg = f"Incidens bejelentés érkezett ({incident_type}). {labels.get(directive, directive)}. Biztosítsd a járművet/utasokat, majd kövesd a diszpécseri utasítást."
+            # Includes CUSTOM (non-severe), ROUTE_CLOSED, and any other non-critical reports
+            directive = "END_OF_ROUTE"
+            directive_text_hu = "Végállomásig közlekedik, utána kiáll"
+            directive_text_en = "Run to terminus, then pull out"
+            action_hu = "Telephelyen"
+            action_en = "At depot"
+            cancels = True
+            msg_hu = "Központ: vettem. A járatot vigye végig a végállomásig, ott utasleszállítás után álljon ki garázsmenetben a telephelyre."
+            msg_en = "Control: received. Continue to the terminus, disembark passengers there, then proceed to depot out of service."
+
         return {
             "directive": directive,
-            "directive_text": labels.get(directive, directive) if 'labels' in locals() else directive,
-            "action_button_label": action,
+            "directive_text": directive_text_en if lang == "en" else directive_text_hu,
+            "action_button_label": action_en if lang == "en" else action_hu,
             "cancels_route": cancels,
-            "dispatch_message": msg,
+            "dispatch_message": msg_en if lang == "en" else msg_hu,
             "fallback_used": True,
             "fallback_reason": reason,
         }
@@ -473,7 +503,7 @@ class AIClient:
             self._finalize_debug("incident", payload, result)
             return result
         except Exception as e:
-            reason = str(e)[:200]
+            reason = _format_ai_error(e)
             result = self._fallback_incident(payload, reason=reason)
             self._finalize_debug("incident", payload, result, fallback_reason=reason)
             return result
@@ -705,7 +735,7 @@ class AIClient:
             self._finalize_debug("grading", payload, result)
             return result
         except Exception as e:
-            reason = str(e)[:200]
+            reason = _format_ai_error(e)
             result = self._fallback_grade(payload, reason=reason)
             self._finalize_debug("grading", payload, result, fallback_reason=reason)
             return result
