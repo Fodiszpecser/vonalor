@@ -236,6 +236,12 @@
   // -------------------------
   // Rendering
   // -------------------------
+  function gameTimeDisplay(hourValue) {
+    if (hourValue === null || hourValue === undefined || Number.isNaN(Number(hourValue))) return '--:--';
+    const h = Math.max(0, Math.min(23, Math.floor(Number(hourValue))));
+    return String(h).padStart(2, '0') + ':00';
+  }
+
   function gameTimeLabel() {
     const tel = state.snapshot?.telemetry || {};
     return gameTimeDisplay(tel.in_game_hour);
