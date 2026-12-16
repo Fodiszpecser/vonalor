@@ -45,19 +45,7 @@
       .replace(/'/g, '&#39;');
   }
 
-  function fmtTime(ts) {
-    if (!ts) return '—';
-    const d = new Date(ts * 1000);
-    if (Number.isNaN(d.getTime())) return '—';
-    return d.toLocaleTimeString('hu-HU', { hour12: false });
-  }
 
-  function fmtDateTime(ts) {
-    if (!ts) return '—';
-    const d = new Date(ts * 1000);
-    if (Number.isNaN(d.getTime())) return '—';
-    return d.toLocaleString('hu-HU', { hour12: false });
-  }
 
   function delayDisplay(delaySec) {
     if (delaySec === null || delaySec === undefined || Number.isNaN(Number(delaySec))) return '—';
@@ -236,7 +224,22 @@
   // -------------------------
   // Rendering
   // -------------------------
-  function gameTimeDisplay(hourValue) {
+  function gameTimeDisplay(hourValue, timeValue) {
+    if (typeof timeValue === 'string' && timeValue.trim()) {
+      const s = timeValue.trim();
+      // Accept HH:MM or HH:MM:SS
+      const m = s.match(/^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$/);
+      if (m) {
+        const hh = String(Math.max(0, Math.min(23, Number(m[1])))).padStart(2, '0');
+        const mm = String(Math.max(0, Math.min(59, Number(m[2])))).padStart(2, '0');
+        if (m[3] !== undefined) {
+          const ss = String(Math.max(0, Math.min(59, Number(m[3])))).padStart(2, '0');
+          return `${hh}:${mm}:${ss}`;
+        }
+        return `${hh}:${mm}`;
+      }
+      return s;
+    }
     if (hourValue === null || hourValue === undefined || Number.isNaN(Number(hourValue))) return '--:--';
     const h = Math.max(0, Math.min(23, Math.floor(Number(hourValue))));
     return String(h).padStart(2, '0') + ':00';
@@ -244,13 +247,12 @@
 
   function gameTimeLabel() {
     const tel = state.snapshot?.telemetry || {};
-    return gameTimeDisplay(tel.in_game_hour);
+    return gameTimeDisplay(tel.in_game_hour, tel.in_game_time);
   }
 
   function renderConnection() {
     const snap = state.snapshot;
     const last = snap?.connection?.last_packet_at;
-    const pkt = snap?.connection?.packet_count ?? 0;
     // Freshness check is local-only; do NOT display PC clock timestamps.
     const udpOk = !!(last && ((Date.now() / 1000) - last) < 10);
     const udpText = udpOk ? t('status_live', 'ÉLŐ') : t('status_offline', 'NINCS JEL');
@@ -265,24 +267,18 @@
 
     const connText = $('connText');
     const connDotWrap = $('valConn');
-    const connDot = $('connDot');
     const connLabel = (!state.wsConnected)
       ? (state.lang === 'en' ? 'OFFLINE' : 'OFFLINE')
       : (udpOk ? (state.lang === 'en' ? 'ONLINE' : 'ONLINE') : (state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL'));
     if (connText) connText.textContent = connLabel;
     if (connDotWrap) {
       connDotWrap.className = 'obu-status ' + (!state.wsConnected ? 'offline' : (udpOk ? 'online' : 'warn'));
-    } else if ($('valConn')) {
-      // fallback for older markup
-      const el = $('valConn');
-      el.textContent = connLabel;
-      el.className = 'metric-value ' + (!state.wsConnected ? 'conn-bad' : (udpOk ? 'conn-ok' : 'conn-warn'));
     }
-    if (connDot) { /* styled by parent class */ }
 
+    // No PC clock / no UDP wall-clock timestamp. Show in-game time only.
     const gt = gameTimeLabel();
-    setText('lastPacketMeta', last ? `UDP #${pkt} | ${state.lang === 'en' ? 'Game time' : 'Játékidő'} ${gt}` : (state.lang === 'en' ? 'No UDP packet yet' : 'Még nincs UDP csomag'));
-    setText('telemetryMeta', last ? `UDP #${pkt} | ${state.lang === 'en' ? 'Game time' : 'Játékidő'} ${gt}` : '—');
+    setText('lastPacketMeta', gt !== '--:--' ? (state.lang === 'en' ? `Game time ${gt}` : `Játékidő ${gt}`) : '—');
+    setText('telemetryMeta', gt !== '--:--' ? (state.lang === 'en' ? `Game time ${gt}` : `Játékidő ${gt}`) : '—');
   }
   function renderTelemetryBar() {
     const tel = state.snapshot?.telemetry || {};
@@ -305,7 +301,7 @@
     );
 
     const gameTimeEl = $('valGameTime');
-    if (gameTimeEl) gameTimeEl.textContent = gameTimeDisplay(tel.in_game_hour);
+    if (gameTimeEl) gameTimeEl.textContent = gameTimeDisplay(tel.in_game_hour, tel.in_game_time);
     setText('valCompletion', completion === null ? '—' : `${Math.round(completion)}%`);
     setText('valStop', stop);
     setText('valNextStops', nextStops.length ? nextStops.join(' → ') : '—');
@@ -458,7 +454,8 @@
     }
     const fallbackGameTime = gameTimeLabel();
     container.innerHTML = log.map(entry => {
-      const ts = entry.game_time || fallbackGameTime || '--:--:--';
+      // Show ONLY in-game time in event log entries.
+      const ts = entry.game_time || fallbackGameTime || '--:--';
       const type = String(entry.type || 'event');
       const payload = entry.payload || {};
       const msg = formatLogMessage(type, payload);
@@ -550,7 +547,7 @@
     setText('profileOverall', p.overall_rating || '—');
     setText('profileRuns', String(p.total_runs ?? 0));
     setText('profileAvg', p.average_score === null || p.average_score === undefined ? '—' : String(p.average_score));
-    setText('profileUpdated', p.updated_at ? fmtDateTime(p.updated_at) : '—');
+    setText('profileUpdated', p.updated_at ? (state.lang === 'en' ? 'Saved' : 'Mentve') : '—');
     setText('profileNote', p.notes || '—');
 
     renderList('profileRecurring', p.recurring_issues || [], state.lang === 'en' ? 'No recurring issues.' : 'Nincs visszatérő hiba.');
@@ -589,7 +586,7 @@
             <div class="grade-score">${escapeHtml(String(score))}/100</div>
             <div class="grade-rating">${escapeHtml(String(rating))}</div>
           </div>
-          <div class="grade-meta">${escapeHtml(fmtDateTime(g.ts))} ${g.trip_id ? ` | trip ${escapeHtml(String(g.trip_id))}` : ''}</div>
+          <div class="grade-meta">${g.trip_id ? `trip ${escapeHtml(String(g.trip_id))}` : (state.lang === 'en' ? 'Run' : 'Menet')}</div>
           <div class="grade-summary">${escapeHtml(String(summary))}</div>
           ${critique.length ? `
             <div class="grade-detail-title">${escapeHtml(state.lang === 'en' ? 'Critique' : 'Kritika')}</div>

@@ -7,3 +7,8 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 Thumbs.db
+_tmp_finish.py
+_tmp_fix2.py
+_tmp_fix_css.py
+_tmp_patch_css.py
+_tmp_fix_clock.py
