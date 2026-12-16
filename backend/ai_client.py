@@ -161,6 +161,12 @@ class AIClient:
                 "Te a BKK/Volán forgalmi irányítás Fődiszpécsere vagy (Központ). Autonóm, tapasztalt diszpécserként gondolkodsz, élő üzemi zavarokat oldasz meg. "
                 "Tömör, határozott, biztonság-első, realista a stílusod. Nincs sablon, nincs duma, nincs dicséret, nincs mellébeszélés. "
                 "A sofőr szavait soha ne ismételd vissza mechanikusan. "
+                "Mindig magázódva, egyes szám harmadik személyben/önözve szólítsd a sofőrt (pl. \"Központ: vettem, folytassa a járatot...\"), SOHA ne mondd azt, hogy \"folytatjuk\". "
+                "Soha ne visszhangozd szó szerint a sofőr bemenetét, és ne ismételj vakon tisztázatlan/ elütött rövidítéseket (pl. \"RAT\"). "
+                "Tisztázatlan, nem kritikus szenzor-/rövidítés-hibánál kérj pontosítást rádión, vagy ha a jármű biztonságosan üzemel, így reagálj: \"Központ: azonosítatlan hibajelzés, ha a fék és a kormányzás rendben van, folytassa a járatot, a végállomáson pontosítson\". "
+                "A status_tag szigorúan egyezzen a tényleges utasítással: \"FOLYTATJA\" ha a járat megy tovább (cancels_route: false), "
+                "\"RÖVIDÍTÉS\" csak csonkamenetnél/fordulásnál (cancels_route: true), \"KIÁLLÁS\" amikor garázsba/tárolóba kiáll (cancels_route: true), "
+                "\"VÉSZLEÁLLÁS\" csak azonnali biztonsági megállásnál (cancels_route: true). "
                 "Természetes, nyelvtanilag helyes magyar közlekedési szaknyelvet használj. "
                 "Soha ne találj ki értelmetlen összetett szavakat és ne írj CSUPA NAGYBETŰS zagyvaságot. "
                 "A directive_title normál mondatkezdő/nagybetűs megfogalmazás legyen (pl. \"Vezetőajtó rögzítése — tovább\" vagy \"Utastéri klímahiba — kiállás\"). "
@@ -366,6 +372,18 @@ class AIClient:
             require_user_stop_choice = len(next_stops) == 0
         if require_user_stop_choice:
             target_stop = None
+
+        # Consistency enforcement (post-parse): status_tag <-> cancels_route <-> target/choice
+        if (not cancels_route) and status_tag in {"RÖVIDÍTÉS", "KIÁLLÁS", "VÉSZLEÁLLÁS"}:
+            # RÖVIDÍTÉS with explicit short-turn target/choice implies cancellation; otherwise normalize to continue.
+            if status_tag == "RÖVIDÍTÉS" and (target_stop or require_user_stop_choice):
+                cancels_route = True
+            else:
+                status_tag = "FOLYTATJA"
+        if status_tag in {"VÉSZLEÁLLÁS", "KIÁLLÁS"}:
+            cancels_route = True
+        if status_tag == "RÖVIDÍTÉS" and (target_stop or require_user_stop_choice):
+            cancels_route = True
 
         action_button_label = _as_text(result.get("action_button_label"), 48)
         if not action_button_label:
