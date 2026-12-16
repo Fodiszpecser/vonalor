@@ -143,9 +143,9 @@
     setText('tabBtnSettings', t('tab_settings', 'Beállítások'));
     setText('tabBtnTelemetry', t('tab_telemetry', 'Telemetria'));
 
-    setText('lblRoute', state.lang === 'en' ? 'Line / Route' : 'Viszonylat');
+    setText('lblRoute', state.lang === 'en' ? 'Line' : 'Viszonylat');
     setText('lblBus', state.lang === 'en' ? 'Bus' : 'Busz');
-    setText('lblDelay', state.lang === 'en' ? 'Schedule delay' : 'Késés');
+    setText('lblDelay', state.lang === 'en' ? 'Delay' : 'Késés');
     setText('lblCompletion', t('label_completion', 'Útvonal %'));
     setText('lblStop', (t('label_current_stop', 'Aktuális megálló') + ':'));
     setText('lblNextStops', t('label_next_stops', 'Következő megállók') + ':');
@@ -251,30 +251,34 @@
     const snap = state.snapshot;
     const last = snap?.connection?.last_packet_at;
     const pkt = snap?.connection?.packet_count ?? 0;
-    // Use server snapshot freshness relative to local receipt is unavoidable for UDP status; do NOT show PC clock.
+    // Freshness check is local-only; do NOT display PC clock timestamps.
     const udpOk = !!(last && ((Date.now() / 1000) - last) < 10);
     const udpText = udpOk ? t('status_live', 'ÉLŐ') : t('status_offline', 'NINCS JEL');
+
     const udpEl = $('udpStatus');
-    udpEl.textContent = udpText;
-    udpEl.className = 'pill-value ' + (udpOk ? 'ok' : 'bad');
-
+    if (udpEl) { udpEl.textContent = udpText; udpEl.className = 'pill-value ' + (udpOk ? 'ok' : 'bad'); }
     const wsEl = $('wsStatus');
-    wsEl.textContent = state.wsConnected ? t('status_connected', 'Kapcsolódva') : t('status_disconnected', 'Nincs kapcsolat');
-    wsEl.className = 'pill-value ' + (state.wsConnected ? 'ok' : 'bad');
-
-    const connEl = $('valConn');
-    if (connEl) {
-      if (!state.wsConnected) {
-        connEl.textContent = state.lang === 'en' ? 'OFFLINE' : 'OFFLINE';
-        connEl.className = 'metric-value conn-bad';
-      } else if (udpOk) {
-        connEl.textContent = state.lang === 'en' ? 'ONLINE' : 'ONLINE';
-        connEl.className = 'metric-value conn-ok';
-      } else {
-        connEl.textContent = state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL';
-        connEl.className = 'metric-value conn-warn';
-      }
+    if (wsEl) {
+      wsEl.textContent = state.wsConnected ? t('status_connected', 'Kapcsolódva') : t('status_disconnected', 'Nincs kapcsolat');
+      wsEl.className = 'pill-value ' + (state.wsConnected ? 'ok' : 'bad');
     }
+
+    const connText = $('connText');
+    const connDotWrap = $('valConn');
+    const connDot = $('connDot');
+    const connLabel = (!state.wsConnected)
+      ? (state.lang === 'en' ? 'OFFLINE' : 'OFFLINE')
+      : (udpOk ? (state.lang === 'en' ? 'ONLINE' : 'ONLINE') : (state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL'));
+    if (connText) connText.textContent = connLabel;
+    if (connDotWrap) {
+      connDotWrap.className = 'obu-status ' + (!state.wsConnected ? 'offline' : (udpOk ? 'online' : 'warn'));
+    } else if ($('valConn')) {
+      // fallback for older markup
+      const el = $('valConn');
+      el.textContent = connLabel;
+      el.className = 'metric-value ' + (!state.wsConnected ? 'conn-bad' : (udpOk ? 'conn-ok' : 'conn-warn'));
+    }
+    if (connDot) { /* styled by parent class */ }
 
     const gt = gameTimeLabel();
     setText('lastPacketMeta', last ? `UDP #${pkt} | ${state.lang === 'en' ? 'Game time' : 'Játékidő'} ${gt}` : (state.lang === 'en' ? 'No UDP packet yet' : 'Még nincs UDP csomag'));

@@ -8,71 +8,47 @@
 </head>
 <body>
   <div class="app" id="app">
-    <header class="topbar obu-topbar focus-panel" tabindex="0">
-      <div class="brand-block">
-        <div class="brand-mark">BKK FUTÁR / OBU</div>
-        <div class="brand-title">VONALŐR — Fődiszpécser</div>
-        <div class="brand-sub" id="brandSub">Vonalőr by Fődiszpécser</div>
+    <!-- Compact BKK FUTÁR OBU top bar (single row) -->
+    <header class="obu-bar focus-panel" id="telemetryTopBar" tabindex="0">
+      <div class="obu-brand">
+        <span class="obu-brand-mark">BKK FUTÁR</span>
+        <span class="obu-brand-sub">VONALŐR</span>
       </div>
-      <div class="status-strip">
-        <div class="status-pill status-pill-obu" id="pillOmsi">
-          <span class="pill-label">UDP</span>
-          <span class="pill-value" id="udpStatus">NINCS JEL</span>
-        </div>
-        <div class="status-pill status-pill-obu" id="pillWs">
-          <span class="pill-label">WS</span>
-          <span class="pill-value" id="wsStatus">Nincs kapcsolat</span>
-        </div>
-        <div class="status-pill status-pill-obu small">
-          <span class="pill-label">OMSI</span>
-          <span class="pill-value mono" id="valConn">NINCS JEL</span>
-        </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblRoute">Viszonylat</span>
+        <span class="obu-value mono" id="valRoute">—</span>
       </div>
+      <div class="obu-cell obu-cell-wide">
+        <span class="obu-label" id="lblBus">Busz</span>
+        <span class="obu-value" id="valBus">—</span>
+      </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblDelay">Késés</span>
+        <span class="obu-value mono" id="valDelay">+00:00</span>
+      </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblGameTime">Játékidő</span>
+        <span class="obu-value mono" id="valGameTime">--:--</span>
+      </div>
+      <div class="obu-cell obu-cell-wide">
+        <span class="obu-label" id="lblCompletion">Útvonal</span>
+        <span class="obu-value mono"><span id="valCompletion">0%</span> <span class="obu-sep">·</span> <span id="valStop">—</span></span>
+      </div>
+      <div class="obu-cell obu-cell-status">
+        <span class="obu-label" id="lblConn">OMSI</span>
+        <span class="obu-status" id="valConn"><span class="dot" id="connDot"></span><span id="connText">NINCS JEL</span></span>
+      </div>
+      <!-- hidden compat elements for existing JS hooks -->
+      <span id="udpStatus" style="display:none">NINCS JEL</span>
+      <span id="wsStatus" style="display:none">Nincs kapcsolat</span>
+      <span id="lastPacketMeta" style="display:none">—</span>
+      <span id="telemetryMeta" style="display:none">—</span>
+      <span id="lblStop" style="display:none">Aktuális megálló:</span>
+      <span id="lblNextStops" style="display:none">Következő megállók:</span>
+      <span id="valNextStops" style="display:none">—</span>
+      <span id="brandSub" style="display:none">Vonalőr by Fődiszpécser</span>
+      <span id="hdrTerminal" style="display:none">FUTÁR OBU TERMINÁL</span>
     </header>
-
-    <!-- BKK FUTÁR OBU top telemetry bar -->
-    <section class="telemetry-top panel focus-panel" id="telemetryTopBar" tabindex="0">
-      <div class="panel-header compact">
-        <h2 id="hdrTerminal">FUTÁR OBU TERMINÁL</h2>
-        <div class="panel-meta mono" id="lastPacketMeta">—</div>
-      </div>
-      <div class="telemetry-top-grid">
-        <div class="metric metric-line">
-          <div class="metric-label" id="lblRoute">Viszonylat / Line</div>
-          <div class="metric-value mono" id="valRoute">—</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label" id="lblBus">Jármű / Bus</div>
-          <div class="metric-value" id="valBus">—</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label" id="lblDelay">Menetrendi késés</div>
-          <div class="metric-value mono" id="valDelay">+00:00</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label" id="lblGameTime">Játékidő</div>
-          <div class="metric-value mono" id="valGameTime">--:--</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label" id="lblConn">Kapcsolat</div>
-          <div class="metric-value" id="valConn">NINCS JEL</div>
-        </div>
-      </div>
-      <div class="subline subline-obu">
-        <div class="subline-left">
-          <span class="subline-label" id="lblStop">Aktuális megálló:</span>
-          <span class="subline-value" id="valStop">—</span>
-        </div>
-        <div class="subline-right">
-          <span class="subline-label" id="lblNextStops">Következő megállók:</span>
-          <span class="subline-value mono" id="valNextStops">—</span>
-        </div>
-      </div>
-      <div class="subline subline-meta">
-        <span class="subline-label" id="lblCompletion">Útvonal %:</span>
-        <span class="subline-value mono" id="valCompletion">0%</span>
-      </div>
-    </section>
 
     <nav class="tabs" aria-label="Fő navigáció">
       <button class="tab-btn active" data-tab="terminal" id="tabBtnTerminal">Terminál</button>
