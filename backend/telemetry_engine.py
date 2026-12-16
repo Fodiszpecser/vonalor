@@ -635,14 +635,24 @@ class TelemetryEngine:
     # --------- actions used by API ---------
     def build_context_payload(self) -> Dict[str, Any]:
         tel = self.latest_raw or {}
+        next_stops = tel.get("next_stops") if isinstance(tel.get("next_stops"), list) else []
+        next_stops = [str(s).strip() for s in next_stops[:5] if s is not None and str(s).strip()]
         return {
             "route": tel.get("route"),
             "bus_type": tel.get("bus_type"),
+            "speed_kmh": tel.get("speed_kmh"),
+            "speed_limit_kmh": tel.get("speed_limit_kmh"),
             "delay_sec": tel.get("delay_sec"),
             "scheduled_runtime_sec": tel.get("scheduled_runtime_sec"),
             "tour_completion_pct": tel.get("tour_completion_pct"),
             "current_stop": tel.get("current_stop"),
-            "next_stops": tel.get("next_stops") or [],
+            "next_stops": next_stops,
+            "doors_open": tel.get("doors_open"),
+            "electrics_ok": tel.get("electrics_ok"),
+            "collision": tel.get("collision"),
+            "in_game_time": tel.get("in_game_time"),
+            "in_game_hour": tel.get("in_game_hour"),
+            "ambient_temp_c": tel.get("ambient_temp_c"),
             "delay_reason": self.delay_reason,
             "metrics": self.metrics,
             "trip_id": self.trip_id,
@@ -664,21 +674,24 @@ class TelemetryEngine:
             "trip_id": self.trip_id,
             **decision,
         }
-        # if AI requires stop choice, enter local stop selection state (no AI call on selection)
+        # Local stop selection only (no AI call on selection)
+        status_tag = str(decision.get("status_tag") or "").upper()
+        has_target = bool(str(decision.get("target_stop") or "").strip())
         self.awaiting_custom_stop = bool(decision.get("require_user_stop_choice")) or (
-            decision.get("decision") == "SHORT_TURN" and not decision.get("target_stop")
+            bool(decision.get("cancels_route")) and not has_target and status_tag in {"RÖVIDÍTÉS", "KIÁLLÁS"}
         )
         if not self.awaiting_custom_stop:
-            # if decision provided target stop, store it
             ts = decision.get("target_stop")
             self.custom_stop = ts if isinstance(ts, str) and ts.strip() else None
-        # if decision cancels/short-turn, set active warning so driver can resolve (and auto-grade on resolve)
-        if decision.get("decision") in {"SHORT_TURN", "CANCEL_AND_WAIT"}:
+        # If route is cancelled/short-turned, show active warning so driver can resolve (and auto-grade on resolve)
+        if bool(decision.get("cancels_route")) or decision.get("decision") in {"SHORT_TURN", "CANCEL_AND_WAIT"}:
             self.active_warning = {
                 "kind": "delay_decision",
+                "status_tag": decision.get("status_tag"),
+                "directive_title": decision.get("directive_title") or decision.get("directive_text") or decision.get("decision"),
                 "decision": decision.get("decision"),
-                "directive": decision.get("decision"),
-                "cancels_route": True,
+                "directive": decision.get("directive") or decision.get("decision"),
+                "cancels_route": bool(decision.get("cancels_route", True)),
                 "action_button_label": decision.get("action_button_label") or ("Új járat" if self.config.get("app_lang", "hu") == "hu" else "New trip"),
                 "message": decision.get("dispatch_message"),
                 "target_stop": decision.get("target_stop"),
@@ -687,7 +700,6 @@ class TelemetryEngine:
                 "trip_id": self.trip_id,
             }
         else:
-            # CONTINUE - show as dispatch but no cancel action needed
             self.active_warning = None
         self._append_dispatch_log("delay_decision", str(decision.get("dispatch_message") or ""), {"decision": decision})
         return self.last_dispatch
@@ -712,10 +724,12 @@ class TelemetryEngine:
         warning = {
             "kind": "incident",
             "incident": incident,
+            "status_tag": decision.get("status_tag"),
+            "directive_title": decision.get("directive_title") or decision.get("directive_text"),
             "directive": decision.get("directive"),
-            "directive_text": decision.get("directive_text"),
+            "directive_text": decision.get("directive_text") or decision.get("directive_title"),
             "cancels_route": bool(decision.get("cancels_route")),
-            "action_button_label": decision.get("action_button_label") or ("Új járat" if self.config.get("app_lang", "hu") == "hu" else "New trip"),
+            "action_button_label": decision.get("action_button_label") or ("Végrehajtva" if self.config.get("app_lang", "hu") == "hu" else "Acknowledge"),
             "message": decision.get("dispatch_message"),
             "created_at": _now(),
             "trip_id": self.trip_id,
@@ -728,7 +742,7 @@ class TelemetryEngine:
             **decision,
         }
         self._log("incident_reported", {"incident": incident, "decision": decision, "trip_id": self.trip_id})
-        self._append_dispatch_log("incident", str(decision.get("dispatch_message") or ""), {"directive": decision.get("directive")})
+        self._append_dispatch_log("incident", str(decision.get("dispatch_message") or ""), {"directive": decision.get("directive"), "status_tag": decision.get("status_tag")})
         return warning
 
     def resolve_warning(self) -> Dict[str, Any]:

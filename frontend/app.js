@@ -394,12 +394,20 @@
 
     // Determine what to show
     const showDecision = decision || warning || {};
+    const statusTag = warning?.status_tag || showDecision?.status_tag || null;
+    const directiveTitle = warning?.directive_title || showDecision?.directive_title || warning?.directive_text || showDecision?.directive_text || null;
     const directive = warning?.directive || showDecision?.directive || null;
     const decisionCode = warning?.decision || showDecision?.decision || null;
-    const isIncident = warning?.kind === 'incident' || showDecision?.kind === 'incident_directive';
 
+    // Primary label: AI-written directive title; secondary context: status tag
     let decisionLabel = '—';
-    if (directive) {
+    if (directiveTitle && statusTag) {
+      decisionLabel = `${statusTag} — ${directiveTitle}`;
+    } else if (directiveTitle) {
+      decisionLabel = directiveTitle;
+    } else if (statusTag) {
+      decisionLabel = statusTag;
+    } else if (directive) {
       decisionLabel = t(`directive_${directive}`, directive);
     } else if (decisionCode) {
       decisionLabel = t(`decision_${decisionCode}`, decisionCode);
@@ -412,6 +420,8 @@
       saveableText = showDecision.saveable ? t('yes', 'Igen') : t('no', 'Nem');
     } else if (warning && typeof warning.cancels_route === 'boolean') {
       saveableText = warning.cancels_route ? t('no', 'Nem') : t('yes', 'Igen');
+    } else if (typeof showDecision.cancels_route === 'boolean') {
+      saveableText = showDecision.cancels_route ? t('no', 'Nem') : t('yes', 'Igen');
     }
     setText('valSaveable', saveableText);
 
@@ -420,7 +430,7 @@
     setText('valTargetStop', targetStop || '—');
 
     // action label / message
-    const actionLabel = warning?.action_button_label || showDecision?.action_button_label || (state.lang === 'en' ? 'Acknowledge' : 'Megerősítés');
+    const actionLabel = warning?.action_button_label || showDecision?.action_button_label || (state.lang === 'en' ? 'Acknowledge' : 'Végrehajtva');
     setText('valActionLabel', actionLabel);
 
     const msg = warning?.message || showDecision?.dispatch_message || showDecision?.message || '—';
@@ -434,14 +444,18 @@
     const resolveBtn = $('btnResolveWarning');
     resolveBtn.textContent = actionLabel;
     resolveBtn.disabled = state.pending.resolve;
-    // Style danger/warn based on directive
-    resolveBtn.className = 'btn ' + (warning?.cancels_route ? 'btn-danger' : 'btn-primary');
+    // Style danger/warn based on cancels_route / status
+    const isDanger = !!warning?.cancels_route || String(statusTag || '').includes('VÉSZ');
+    resolveBtn.className = 'btn ' + (isDanger ? 'btn-danger' : 'btn-primary');
 
     // meta
     const metaParts = [];
     if (trip.trip_id) metaParts.push(`Trip ${trip.trip_id}`);
-    if (decision?.fallback_used) metaParts.push('FALLBACK');
-    if (warning?.fallback_used) metaParts.push('FALLBACK');
+    if (statusTag) metaParts.push(statusTag);
+    if (decision?.fallback_used || warning?.fallback_used) {
+      const reason = decision?.fallback_reason || warning?.fallback_reason;
+      metaParts.push(reason ? `FALLBACK: ${reason}` : 'FALLBACK');
+    }
     setText('dispatchMeta', metaParts.join(' | ') || '—');
   }
 

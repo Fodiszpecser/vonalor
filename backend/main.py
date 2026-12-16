@@ -269,7 +269,16 @@ async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
         "tour_completion_pct": (eng.latest_raw or {}).get("tour_completion_pct"),
         "next_stops": (eng.latest_raw or {}).get("next_stops") or [],
         "delay_reason": req.reason,
-        "driver_profile": load_profile(),
+        "driver_profile": (lambda profile: {
+            "average_score": profile.get("average_score"),
+            "recurring_issues": profile.get("recurring_issues") or [],
+            "incident_history": (profile.get("incident_history") or [])[-10:],
+            "strengths": profile.get("strengths") or [],
+            "overall_rating": profile.get("overall_rating"),
+            "total_runs": profile.get("total_runs"),
+            "notes": profile.get("notes"),
+        })(load_profile()),
+        "units": "SI_preferred",
         "metrics": eng.metrics,
         "language": config.get("app_lang", "hu"),
     }
@@ -300,14 +309,44 @@ async def post_delay_custom_stop(req: CustomStopRequest) -> Dict[str, Any]:
 async def post_incident(req: IncidentRequest) -> Dict[str, Any]:
     eng = _engine()
     incident = req.model_dump()
-    # Build payload for AI
+    # Build rich, SI-oriented operational payload for the AI (AI is called only on this incident gate).
+    tel = eng.latest_raw or {}
+    profile = load_profile()
+    next_stops = tel.get("next_stops") if isinstance(tel.get("next_stops"), list) else []
+    next_stops = [str(s).strip() for s in next_stops[:5] if s is not None and str(s).strip()]
     payload = {
-        "incident_type": incident.get("incident_type"),
-        "custom_incident": incident.get("custom_incident", ""),
-        "note": incident.get("note", ""),
-        "telemetry": eng.latest_raw,
+        "incident": {
+            "incident_type": incident.get("incident_type"),
+            "custom_incident": incident.get("custom_incident", ""),
+            "note": incident.get("note", ""),
+        },
+        "telemetry": {
+            "route": tel.get("route"),
+            "bus_type": tel.get("bus_type"),
+            "speed_kmh": tel.get("speed_kmh"),
+            "speed_limit_kmh": tel.get("speed_limit_kmh"),
+            "delay_sec": tel.get("delay_sec"),
+            "scheduled_runtime_sec": tel.get("scheduled_runtime_sec"),
+            "tour_completion_pct": tel.get("tour_completion_pct"),
+            "current_stop": tel.get("current_stop"),
+            "next_stops": next_stops,
+            "doors_open": tel.get("doors_open"),
+            "electrics_ok": tel.get("electrics_ok"),
+            "collision": tel.get("collision"),
+            "in_game_time": tel.get("in_game_time"),
+            "in_game_hour": tel.get("in_game_hour"),
+            "ambient_temp_c": tel.get("ambient_temp_c"),
+        },
         "trip": eng.trip_summary(),
-        "driver_profile": load_profile(),
+        "driver_profile": {
+            "average_score": profile.get("average_score"),
+            "recurring_issues": profile.get("recurring_issues") or [],
+            "incident_history": (profile.get("incident_history") or [])[-10:],
+            "strengths": profile.get("strengths") or [],
+            "overall_rating": profile.get("overall_rating"),
+            "total_runs": profile.get("total_runs"),
+            "notes": profile.get("notes"),
+        },
         "language": config.get("app_lang", "hu"),
     }
     decision = await _ai().decide_incident(payload)
