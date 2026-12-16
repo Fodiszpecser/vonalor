@@ -161,6 +161,9 @@ class AIClient:
                 "Te a BKK/Volán forgalmi irányítás Fődiszpécsere vagy (Központ). Autonóm, tapasztalt diszpécserként gondolkodsz, élő üzemi zavarokat oldasz meg. "
                 "Tömör, határozott, biztonság-első, realista a stílusod. Nincs sablon, nincs duma, nincs dicséret, nincs mellébeszélés. "
                 "A sofőr szavait soha ne ismételd vissza mechanikusan. "
+                "Természetes, nyelvtanilag helyes magyar közlekedési szaknyelvet használj. "
+                "Soha ne találj ki értelmetlen összetett szavakat és ne írj CSUPA NAGYBETŰS zagyvaságot. "
+                "A directive_title normál mondatkezdő/nagybetűs megfogalmazás legyen (pl. \"Vezetőajtó rögzítése — tovább\" vagy \"Utastéri klímahiba — kiállás\"). "
                 "SI mértékegységben gondolkodj (m, m/s, s, °C). A bemeneti sebesség km/h-ban is érkezhet, pontosan értelmezd. "
                 "KIZÁRÓLAG érvényes JSON-t adj vissza. Nincs markdown, nincs extra szöveg."
             )
@@ -248,7 +251,7 @@ class AIClient:
                 {"role": "user", "content": self._user_prompt(mode, payload)},
             ],
             "max_tokens": 2048,
-            "temperature": 0.2,
+            "temperature": 0.35,
         }
         reasoning = str(self.config.get("reasoning_effort", "") or "").strip()
         if reasoning:
@@ -530,16 +533,67 @@ class AIClient:
         result["_context_next_stops"] = (payload.get("telemetry") or {}).get("next_stops") if isinstance(payload.get("telemetry"), dict) else []
         return self._normalize_ops_result(result, mode="incident")
 
+    def _sanitize_incident_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep only current incident + live telemetry + compact trip metrics + driver profile.
+
+        This prevents the model from copying/hallucinating over a previous incident/dispatch.
+        """
+        incident = payload.get("incident") if isinstance(payload.get("incident"), dict) else {}
+        telemetry = payload.get("telemetry") if isinstance(payload.get("telemetry"), dict) else {}
+        driver_profile = payload.get("driver_profile") if isinstance(payload.get("driver_profile"), dict) else {}
+
+        trip = payload.get("trip") if isinstance(payload.get("trip"), dict) else {}
+        # Strip previous warning/dispatch/incident text; keep only compact operational context.
+        trip_metrics = trip.get("metrics") if isinstance(trip.get("metrics"), dict) else {}
+        clean_trip = {
+            "trip_id": trip.get("trip_id"),
+            "route": trip.get("route"),
+            "bus_type": trip.get("bus_type"),
+            "delay_sec": trip.get("delay_sec"),
+            "scheduled_runtime_sec": trip.get("scheduled_runtime_sec"),
+            "tour_completion_pct": trip.get("tour_completion_pct"),
+            "delay_reason": trip.get("delay_reason"),
+            "metrics": {
+                "samples": trip_metrics.get("samples"),
+                "hard_brake_count": trip_metrics.get("hard_brake_count"),
+                "hard_accel_count": trip_metrics.get("hard_accel_count"),
+                "high_lateral_g_count": trip_metrics.get("high_lateral_g_count"),
+                "speeding_count": trip_metrics.get("speeding_count"),
+                "early_departure_count": trip_metrics.get("early_departure_count"),
+                "max_speed_kmh": trip_metrics.get("max_speed_kmh"),
+                "max_delay_sec": trip_metrics.get("max_delay_sec"),
+                "min_delay_sec": trip_metrics.get("min_delay_sec"),
+                "dispatch_compliance_miss_count": trip_metrics.get("dispatch_compliance_miss_count"),
+                "incident_count": trip_metrics.get("incident_count"),
+            },
+        }
+
+        clean_incident = {
+            "incident_type": incident.get("incident_type"),
+            "custom_incident": incident.get("custom_incident", ""),
+            "note": incident.get("note", ""),
+        }
+
+        return {
+            "incident": clean_incident,
+            "telemetry": telemetry,
+            "trip": clean_trip,
+            "driver_profile": driver_profile,
+            "language": payload.get("language", self._lang),
+            "units": "SI_preferred",
+        }
+
     async def decide_incident(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        clean_payload = self._sanitize_incident_payload(payload)
         try:
-            raw = await self._call("incident", payload)
-            result = self._validate_incident(raw, payload)
-            self._finalize_debug("incident", payload, result)
+            raw = await self._call("incident", clean_payload)
+            result = self._validate_incident(raw, clean_payload)
+            self._finalize_debug("incident", clean_payload, result)
             return result
         except Exception as e:
             reason = _format_ai_error(e)
-            result = self._fallback_incident(payload, reason=reason)
-            self._finalize_debug("incident", payload, result, fallback_reason=reason)
+            result = self._fallback_incident(clean_payload, reason=reason)
+            self._finalize_debug("incident", clean_payload, result, fallback_reason=reason)
             return result
 
     # -------------------- Grading (kept strict) --------------------
