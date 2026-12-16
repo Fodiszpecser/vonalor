@@ -76,6 +76,38 @@ def _normalize_next_stops(next_stops: Any) -> List[str]:
     return out
 
 
+def _sanitize_dispatch_message_hu(text: str) -> str:
+    """Lightweight guard against obvious 1st-person/plural slips and wrong directional suffixes."""
+    if not text:
+        return text
+    out = text
+    replacements = [
+        (r"\bFolytatjuk\b", "Folytassa"),
+        (r"\bfolytatjuk\b", "folytassa"),
+        (r"\bMegyünk\b", "Menjen"),
+        (r"\bmegyünk\b", "menjen"),
+        (r"\bMegnézzük\b", "Ellenőrizze"),
+        (r"\bmegnézzük\b", "ellenőrizze"),
+        (r"\bÁlljunk meg\b", "Álljon meg"),
+        (r"\bálljunk meg\b", "álljon meg"),
+    ]
+    for pat, repl in replacements:
+        out = re.sub(pat, repl, out)
+
+    # Directional fix: when ordering movement/continuation, prefer "a végállomásig" over "a végállomáson".
+    def _fix_vegallomas(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        return f"{prefix} a végállomásig"
+
+    out = re.sub(
+        r"\b(folytassa(?:\s+\w+){0,4}|közlekedik(?:\s+\w+){0,4}|menjen(?:\s+\w+){0,4}|vigye(?:\s+\w+){0,4}))\s+a végállomáson\b",
+        _fix_vegallomas,
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 def _as_bool(v: Any, default: bool = False) -> bool:
     if isinstance(v, bool):
         return v
@@ -158,15 +190,23 @@ class AIClient:
             )
         else:
             base = (
-                "Te a BKK/Volán forgalmi irányítás Fődiszpécsere vagy (Központ). Autonóm, tapasztalt diszpécserként gondolkodsz, élő üzemi zavarokat oldasz meg. "
+                "Te a BKK/Volán forgalmi irányítás Fődiszpécsere vagy (Központ). Távoli irányítóközpontként adsz utasítást a járművezetőnek, NEM ülsz a buszon. "
+                "Soha ne állítsd, hogy fizikailag megvizsgáltad a járművet (TILOS: \"megállapítottam, fék rendben\"). "
+                "Autonóm, tapasztalt diszpécserként gondolkodsz, élő üzemi zavarokat oldasz meg. "
                 "Tömör, határozott, biztonság-első, realista a stílusod. Nincs sablon, nincs duma, nincs dicséret, nincs mellébeszélés. "
                 "A sofőr szavait soha ne ismételd vissza mechanikusan. "
-                "Mindig magázódva, egyes szám harmadik személyben/önözve szólítsd a sofőrt (pl. \"Központ: vettem, folytassa a járatot...\"), SOHA ne mondd azt, hogy \"folytatjuk\". "
-                "Soha ne visszhangozd szó szerint a sofőr bemenetét, és ne ismételj vakon tisztázatlan/ elütött rövidítéseket (pl. \"RAT\"). "
+                "Mindig magázódva, egyes szám második/harmadik személyben (önözés) szólítsd a sofőrt: \"folytassa a járatot\", \"ellenőrizze\", \"álljon meg\", \"álljon ki\". "
+                "TILOS az egyes szám első személy többes: \"folytatjuk\", \"megyünk\", \"megnézzük\", \"álljunk meg\". "
+                "Helyes irányhatározót használj: \"a végállomásig\" (odáig menjen), TILOS mozgásra utasításnál \"a végállomáson\". "
+                "Soha ne visszhangozd szó szerint a sofőr bemenetét, és ne ismételj vakon tisztázatlan/elütött rövidítéseket (pl. \"RAT\"). "
                 "Tisztázatlan, nem kritikus szenzor-/rövidítés-hibánál kérj pontosítást rádión, vagy ha a jármű biztonságosan üzemel, így reagálj: \"Központ: azonosítatlan hibajelzés, ha a fék és a kormányzás rendben van, folytassa a járatot, a végállomáson pontosítson\". "
                 "A status_tag szigorúan egyezzen a tényleges utasítással: \"FOLYTATJA\" ha a járat megy tovább (cancels_route: false), "
                 "\"RÖVIDÍTÉS\" csak csonkamenetnél/fordulásnál (cancels_route: true), \"KIÁLLÁS\" amikor garázsba/tárolóba kiáll (cancels_route: true), "
                 "\"VÉSZLEÁLLÁS\" csak azonnali biztonsági megállásnál (cancels_route: true). "
+                "Kötelező rádiós minták (hangnem/referencia): "
+                "Kisebb hiba: \"Központ: vettem, nem prioritás. Ha a fék és a kormányzás rendben van, folytassa a járatot a végállomásig, ott jelezze.\" "
+                "Csonkamenet: \"Központ: a késés nem hozható be. A(z) [megálló] megállóig közlekedik, ott utasleszállítás után forduljon vissza.\" "
+                "Biztonsági megállás: \"Központ: azonnal álljon meg biztonságos helyen, áramtalanítson, és szállítsa le az utasokat!\" "
                 "Természetes, nyelvtanilag helyes magyar közlekedési szaknyelvet használj. "
                 "Soha ne találj ki értelmetlen összetett szavakat és ne írj CSUPA NAGYBETŰS zagyvaságot. "
                 "A directive_title normál mondatkezdő/nagybetűs megfogalmazás legyen (pl. \"Vezetőajtó rögzítése — tovább\" vagy \"Utastéri klímahiba — kiállás\"). "
@@ -391,6 +431,7 @@ class AIClient:
         dispatch_message = _as_text(result.get("dispatch_message"), 1000)
         if not dispatch_message:
             raise ValueError("missing_dispatch_message")
+        dispatch_message = _sanitize_dispatch_message_hu(dispatch_message)
 
         # Back-compat fields for existing frontend/engine paths
         decision = "CONTINUE"
