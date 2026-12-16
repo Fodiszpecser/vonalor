@@ -200,7 +200,7 @@ class AIClient:
         if mode == "delay":
             return base + " Task: autonomous delay decision (50%+ schedule delay trigger)." + schema + autonomy
         if mode == "incident":
-            return base + " Task: autonomous incident/breakdown triage and directive." + schema + autonomy
+            return base + " Task: autonomous incident/breakdown triage and directive. Use ONLY the newly submitted incident object, current telemetry, and numeric trip metrics in the payload; ignore any assumption about previous incidents. " + schema + autonomy
         # grading
         if lang == "en":
             return base + (
@@ -552,39 +552,45 @@ class AIClient:
         return self._normalize_ops_result(result, mode="incident")
 
     def _sanitize_incident_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Keep only current incident + live telemetry + compact trip metrics + driver profile.
+        """Build a clean incident-only prompt payload.
 
-        This prevents the model from copying/hallucinating over a previous incident/dispatch.
+        Pass ONLY the newly submitted incident object, current telemetry, and numeric trip metrics.
+        Exclude active_warning, last_dispatch, events, and any previous incident fields/text.
         """
         incident = payload.get("incident") if isinstance(payload.get("incident"), dict) else {}
-        telemetry = payload.get("telemetry") if isinstance(payload.get("telemetry"), dict) else {}
-        driver_profile = payload.get("driver_profile") if isinstance(payload.get("driver_profile"), dict) else {}
 
-        trip = payload.get("trip") if isinstance(payload.get("trip"), dict) else {}
-        # Strip previous warning/dispatch/incident text; keep only compact operational context.
-        trip_metrics = trip.get("metrics") if isinstance(trip.get("metrics"), dict) else {}
-        clean_trip = {
-            "trip_id": trip.get("trip_id"),
-            "route": trip.get("route"),
-            "bus_type": trip.get("bus_type"),
-            "delay_sec": trip.get("delay_sec"),
-            "scheduled_runtime_sec": trip.get("scheduled_runtime_sec"),
-            "tour_completion_pct": trip.get("tour_completion_pct"),
-            "delay_reason": trip.get("delay_reason"),
-            "metrics": {
-                "samples": trip_metrics.get("samples"),
-                "hard_brake_count": trip_metrics.get("hard_brake_count"),
-                "hard_accel_count": trip_metrics.get("hard_accel_count"),
-                "high_lateral_g_count": trip_metrics.get("high_lateral_g_count"),
-                "speeding_count": trip_metrics.get("speeding_count"),
-                "early_departure_count": trip_metrics.get("early_departure_count"),
-                "max_speed_kmh": trip_metrics.get("max_speed_kmh"),
-                "max_delay_sec": trip_metrics.get("max_delay_sec"),
-                "min_delay_sec": trip_metrics.get("min_delay_sec"),
-                "dispatch_compliance_miss_count": trip_metrics.get("dispatch_compliance_miss_count"),
-                "incident_count": trip_metrics.get("incident_count"),
-            },
-        }
+        # Accept telemetry from either key; keep it as live snapshot only.
+        telemetry_raw = payload.get("telemetry") if isinstance(payload.get("telemetry"), dict) else {}
+        telemetry: Dict[str, Any] = {}
+        for k in (
+            "route", "bus_type", "speed_kmh", "speed_limit_kmh", "delay_sec",
+            "scheduled_runtime_sec", "tour_completion_pct", "current_stop", "next_stops",
+            "doors_open", "electrics_ok", "collision", "in_game_time", "in_game_hour", "ambient_temp_c",
+        ):
+            if k in telemetry_raw:
+                telemetry[k] = telemetry_raw.get(k)
+
+        # Numeric trip metrics only (no warnings/dispatch/events/incident history).
+        metrics_src: Dict[str, Any] = {}
+        if isinstance(payload.get("trip_metrics"), dict):
+            metrics_src = payload.get("trip_metrics") or {}
+        elif isinstance(payload.get("metrics"), dict):
+            metrics_src = payload.get("metrics") or {}
+        elif isinstance(payload.get("trip"), dict) and isinstance((payload.get("trip") or {}).get("metrics"), dict):
+            metrics_src = ((payload.get("trip") or {}).get("metrics") or {})
+
+        numeric_metric_keys = (
+            "samples", "hard_brake_count", "hard_accel_count", "high_lateral_g_count",
+            "speeding_count", "early_departure_count", "max_speed_kmh", "max_delay_sec",
+            "min_delay_sec", "dispatch_compliance_miss_count", "incident_count",
+        )
+        trip_metrics: Dict[str, Any] = {}
+        for k in numeric_metric_keys:
+            v = metrics_src.get(k)
+            if isinstance(v, bool):
+                trip_metrics[k] = int(v)
+            elif isinstance(v, (int, float)):
+                trip_metrics[k] = v
 
         clean_incident = {
             "incident_type": incident.get("incident_type"),
@@ -592,13 +598,11 @@ class AIClient:
             "note": incident.get("note", ""),
         }
 
+        # ONLY these fields (plus harmless units marker is omitted to follow instruction strictly).
         return {
             "incident": clean_incident,
             "telemetry": telemetry,
-            "trip": clean_trip,
-            "driver_profile": driver_profile,
-            "language": payload.get("language", self._lang),
-            "units": "SI_preferred",
+            "trip_metrics": trip_metrics,
         }
 
     async def decide_incident(self, payload: Dict[str, Any]) -> Dict[str, Any]:

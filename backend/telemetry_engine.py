@@ -721,9 +721,16 @@ class TelemetryEngine:
 
     def apply_incident_decision(self, incident: Dict[str, Any], decision: Dict[str, Any]) -> Dict[str, Any]:
         self.metrics["incident_count"] = int(self.metrics.get("incident_count", 0)) + 1
+        # Cleanly overwrite any previous warning/dispatch so stale prior-incident text never leaks.
+        self.active_warning = None
+        self.last_dispatch = None
         warning = {
             "kind": "incident",
-            "incident": incident,
+            "incident": {
+                "incident_type": incident.get("incident_type"),
+                "custom_incident": incident.get("custom_incident", ""),
+                "note": incident.get("note", ""),
+            },
             "status_tag": decision.get("status_tag"),
             "directive_title": decision.get("directive_title") or decision.get("directive_text"),
             "directive": decision.get("directive"),
