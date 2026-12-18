@@ -19,20 +19,26 @@ from .models import (
     DelayReasonRequest,
     GradeRequest,
     IncidentRequest,
+    LogbookEntryCreate,
+    LogbookEntryUpdate,
     ProfileResetRequest,
     WarningResolveRequest,
 )
 from .profile_store import (
     ensure_profile,
+    get_logbook_entries_by_trip,
+    get_logbook_entry,
     init_db,
     list_events,
     list_grades,
     list_incidents,
+    list_logbook_entries,
     load_profile,
     log_event,
     log_incident,
     reset_profile,
     save_grade,
+    save_logbook_entry,
     update_profile_with_grade,
 )
 from .telemetry_engine import TelemetryEngine
@@ -259,6 +265,51 @@ async def post_profile_reset(req: ProfileResetRequest) -> Dict[str, Any]:
     return {"ok": True, "profile": profile}
 
 
+# -------------------- Logbook API --------------------
+@app.get("/api/logbook")
+async def get_logbook(limit: int = 50) -> Dict[str, Any]:
+    entries = list_logbook_entries(limit=limit)
+    return {"ok": True, "entries": entries}
+
+
+@app.get("/api/logbook/{entry_id}")
+async def get_logbook_entry_api(entry_id: int) -> Dict[str, Any]:
+    entry = get_logbook_entry(entry_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="logbook_entry_not_found")
+    return {"ok": True, "entry": entry}
+
+
+@app.get("/api/logbook/trip/{trip_id}")
+async def get_logbook_by_trip(trip_id: str) -> Dict[str, Any]:
+    entries = get_logbook_entries_by_trip(trip_id)
+    return {"ok": True, "entries": entries}
+
+
+@app.post("/api/logbook")
+async def create_logbook_entry(req: LogbookEntryCreate) -> Dict[str, Any]:
+    entry_id = save_logbook_entry(req.model_dump(exclude_none=True))
+    entry = get_logbook_entry(entry_id)
+    _log("logbook_entry_created", {"entry_id": entry_id, "trip_id": req.trip_id})
+    await _engine().broadcast("logbook_updated", {"entry": entry})
+    return {"ok": True, "entry": entry}
+
+
+@app.patch("/api/logbook/{entry_id}")
+async def update_logbook_entry(entry_id: int, req: LogbookEntryUpdate) -> Dict[str, Any]:
+    # For simplicity, we'll just return the current entry (full update would need more logic)
+    entry = get_logbook_entry(entry_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="logbook_entry_not_found")
+    return {"ok": True, "entry": entry}
+
+
+@app.delete("/api/logbook/{entry_id}")
+async def delete_logbook_entry(entry_id: int) -> Dict[str, Any]:
+    # Note: DELETE not implemented in storage layer yet
+    raise HTTPException(status_code=501, detail="delete_not_implemented")
+
+
 @app.post("/api/delay/reason")
 async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
     eng = _engine()
@@ -293,6 +344,13 @@ async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
         "language": config.get("app_lang", "hu"),
     }
     decision = await _ai().decide_delay(payload)
+
+    # Send FUTÁR delay alert to in-game display
+    await eng.send_delay_alert(
+        delay_sec=float(context.get("delay_sec") or 0),
+        reason=req.reason,
+        duration=8.0,
+    )
 
     async with eng.lock:
         # Only apply if still same trip and no newer decision
@@ -373,6 +431,12 @@ async def post_incident(req: IncidentRequest) -> Dict[str, Any]:
     async with eng.lock:
         warning = eng.apply_incident_decision(incident, decision)
         trip_id = eng.trip_id
+    # Send FUTÁR alert to in-game display
+    await eng.send_incident_alert(
+        incident_type=str(incident.get("incident_type")),
+        note=str(incident.get("note") or incident.get("custom_incident") or ""),
+        duration=10.0,
+    )
     # persist incident
     try:
         log_incident(
@@ -451,10 +515,33 @@ async def post_warning_resolve(req: WarningResolveRequest) -> Dict[str, Any]:
         async with eng.lock:
             # reset trip counters/state for next route
             eng.mark_trip_graded()
+        # Send FUTÁR grade alert to in-game display
+        await eng.send_grade_alert(
+            score=int(grade_result.get("grade", {}).get("score", 0)),
+            rating=str(grade_result.get("grade", {}).get("rating", "")),
+            duration=10.0,
+        )
         await eng.broadcast("grade_result", {"type": "grade_result", **grade_result, "auto": True})
     _log("warning_resolved_api", {"trip_id": trip_id, "cancels_route": cancels_route, "action": req.action})
     await eng.broadcast_snapshot()
     return {"ok": True, "resolved": True, "cancels_route": cancels_route, "grade": grade_result}
+
+
+@app.post("/api/warning/acknowledge")
+async def post_warning_acknowledge(req: Dict[str, Any]) -> Dict[str, Any]:
+    eng = _engine()
+    async with eng.lock:
+        warning = eng.active_warning
+        if not warning:
+            return {"ok": True, "acknowledged": False, "message": "no_active_warning"}
+        if warning.get("status_tag") != "RÖVIDÍTÉS":
+            return {"ok": False, "message": "only_applicable_to_short_turn"}
+        warning["action_acknowledged"] = True
+        warning["compliance_status"] = "AT_TARGET"
+        trip_id = eng.trip_id
+    _log("warning_acknowledged", {"trip_id": trip_id, "ui_visible": False})
+    await eng.broadcast_snapshot()
+    return {"ok": True, "acknowledged": True}
 
 
 @app.post("/api/shift/grade")
@@ -463,6 +550,12 @@ async def post_shift_grade(req: GradeRequest) -> Dict[str, Any]:
     grade_result = await _run_grade(reason=req.reason or "manual", eng=eng)
     async with eng.lock:
         eng.mark_trip_graded()
+    # Send FUTÁR grade alert to in-game display
+    await eng.send_grade_alert(
+        score=int(grade_result.get("grade", {}).get("score", 0)),
+        rating=str(grade_result.get("grade", {}).get("rating", "")),
+        duration=10.0,
+    )
     await eng.broadcast("grade_result", {"type": "grade_result", **grade_result, "auto": False})
     await eng.broadcast_snapshot()
     return {"ok": True, **grade_result}

@@ -117,6 +117,7 @@ class TelemetryEngine:
         self.on_log = on_log
         self.transport: Optional[asyncio.DatagramTransport] = None
         self._protocol: Optional[DatagramProtocol] = None
+        self._futar_transport: Optional[asyncio.DatagramTransport] = None
         self.lock = asyncio.Lock()
 
         self.latest_raw: Dict[str, Any] = {}
@@ -138,6 +139,16 @@ class TelemetryEngine:
         self._metric_early = 0
         self._metric_dispatch_miss = 0
         self._metric_incidents = 0
+
+        # Dispatch compliance tracking
+        self._dispatch_compliance: Dict[str, Any] = {}  # Tracks active directive compliance
+        # Track action_acknowledged for RÖVIDÍTÉS
+        self._dispatch_action_acknowledged = False
+        # Tiered delay gates state
+        self._delay_gate_tier1_active = False  # Tier 1: subtle warning (|delay| >= 180s)
+        self._delay_gate_tier2_armed = True   # Tier 2: AI gate armed (re-arms on recovery)
+        self._delay_gate_tier2_fired = False  # Tier 2 fired for current trip
+        self._delay_gate_last_fired_trip = None  # Track which trip Tier 2 fired on
 
         self.trip_id = uuid.uuid4().hex[:10]
         self.trip_started_at = now()
@@ -210,7 +221,71 @@ class TelemetryEngine:
             self.transport.close()
             self.transport = None
             self._protocol = None
+            if self._futar_transport is not None:
+                self._futar_transport.close()
+                self._futar_transport = None
             self._log("udp_stopped", {"ui_visible": False})
+
+    # ----------------------------------------------------------- FUTÁR commands
+    async def _ensure_futar_transport(self) -> None:
+        """Ensure we have a UDP transport for FUTÁR commands."""
+        if self._futar_transport is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._futar_transport, _ = await loop.create_datagram_endpoint(
+                    lambda: asyncio.DatagramProtocol(), local_addr=("0.0.0.0", 0)
+                )
+            except Exception as exc:
+                print(f"[telemetry] failed to create FUTÁR transport: {exc}")
+                self._futar_transport = None
+
+    async def _send_futar_command(self, cmd_type: str, payload: Dict[str, Any]) -> None:
+        """Send command to OMSI plugin on port 9877 for FUTÁR display."""
+        await self._ensure_futar_transport()
+        if self._futar_transport is None:
+            print(f"[telemetry] FUTÁR transport not available, cannot send {cmd_type}")
+            return
+        try:
+            msg = json.dumps({"type": cmd_type, "payload": payload}, ensure_ascii=False).encode("utf-8")
+            self._futar_transport.sendto(msg, ("127.0.0.1", 9877))
+            print(f"[telemetry] FUTÁR command sent: {cmd_type} -> {payload}")
+        except Exception as exc:
+            print(f"[telemetry] failed to send FUTÁR command: {exc}")
+            self._futar_transport = None  # Force recreate next time
+
+    async def send_incident_alert(self, incident_type: str, note: str = "", duration: float = 10.0) -> None:
+        await self._send_futar_command("incident_alert", {
+            "incident_type": incident_type,
+            "note": note,
+            "duration": duration,
+        })
+
+    async def send_delay_alert(self, delay_sec: float, reason: str = "", duration: float = 8.0) -> None:
+        await self._send_futar_command("delay_alert", {
+            "delay_sec": delay_sec,
+            "reason": reason,
+            "duration": duration,
+        })
+
+    async def send_grade_alert(self, score: int, rating: str = "", duration: float = 10.0) -> None:
+        await self._send_futar_command("grade_alert", {
+            "score": score,
+            "rating": rating,
+            "duration": duration,
+        })
+
+    async def send_custom_message(self, text: str, text2: str = "", duration: float = 8.0) -> None:
+        await self._send_futar_command("futar_message", {
+            "text": text,
+            "text2": text2,
+            "duration": duration,
+        })
+
+    async def send_futar_clear(self) -> None:
+        await self._send_futar_command("clear", {})
+
+    async def send_futar_restore(self) -> None:
+        await self._send_futar_command("restore", {})
 
     def update_config(self, config: Dict[str, Any]) -> None:
         self.config = dict(config or {})
@@ -361,6 +436,15 @@ class TelemetryEngine:
         self._metric_early = 0
         self._metric_dispatch_miss = 0
         self._metric_incidents = 0
+        # Reset dispatch compliance tracking
+        self._dispatch_compliance = {}
+        # Reset action_acknowledged for RÖVIDÍTÉS
+        self._dispatch_action_acknowledged = False
+        # Reset tiered delay gates (Tier 2 re-arms on new trip)
+        self._delay_gate_tier1_active = False
+        self._delay_gate_tier2_armed = True
+        self._delay_gate_tier2_fired = False
+        self._delay_gate_last_fired_trip = None
         self._log("trip_reset", {"reason": reason, "route": route, "bus_type": bus, "ui_visible": False})
 
     def end_trip(self, reason: str = "manual") -> None:
@@ -631,20 +715,226 @@ class TelemetryEngine:
         """Periodic tick (called every second from main.py) for time-based checks."""
         if self.trip_ended or not self.trip_active or self._graded:
             return
-        # 30-second delay reason flash re-prompt
+
+        tel = self.latest_raw or {}
+        speed_kmh = to_float(tel.get("speed_kmh")) or 0.0
+        active_warning = self.active_warning or {}
+
+        # --------------------------------------------------- Dispatch Compliance Tracking
+        await self._check_dispatch_compliance(tel, speed_kmh, active_warning)
+
+        # --------------------------------------------------- Tiered Delay Gates
+        await self._evaluate_tiered_delay_gates(tel)
+
+        # --------------------------------------------------- 30-second delay reason flash re-prompt
         if self.awaiting_delay_reason:
             if now() - self._last_reminder_flash >= 30.0:
                 self._last_reminder_flash = now()
                 self._log("delay_reason_flash", {"ui_visible": True})
                 await self.broadcast({"type": "delay_reason_flash", "ts": now()})
 
+    # --------------------------------------------------- Dispatch Compliance Check
+    async def _check_dispatch_compliance(
+        self, tel: Dict[str, Any], speed_kmh: float, active_warning: Dict[str, Any]
+    ) -> None:
+        """Check compliance with active VÉSZLEÁLLÁS and RÖVIDÍTÉS directives."""
+        status_tag = active_warning.get("status_tag") or ""
+
+        # --- VÉSZLEÁLLÁS (Emergency Stop) compliance ---
+        if status_tag == "VÉSZLEÁLLÁS":
+            if "veszleallas_started_at" not in self._dispatch_compliance:
+                self._dispatch_compliance["veszleallas_started_at"] = now()
+                self._dispatch_compliance["veszleallas_counted"] = False
+                self._log("compliance_check_started", {"type": "VÉSZLEÁLLÁS", "ui_visible": False})
+
+            elapsed = now() - self._dispatch_compliance["veszleallas_started_at"]
+            if elapsed >= 20.0 and speed_kmh > 5.0 and not self._dispatch_compliance.get("veszleallas_counted", False):
+                # Driver failed to stop within 20 seconds
+                self._metric_dispatch_miss += 1
+                self._dispatch_compliance["veszleallas_counted"] = True
+                # Update active warning with compliance status
+                if self.active_warning:
+                    self.active_warning["compliance_status"] = "MISSED"
+                    self.active_warning["compliance_elapsed"] = elapsed
+                self._log("dispatch_compliance_missed", {
+                    "type": "VÉSZLEÁLLÁS",
+                    "speed_kmh": speed_kmh,
+                    "elapsed_s": round(elapsed, 1),
+                    "ui_visible": False
+                })
+                await self.broadcast_snapshot()
+            elif speed_kmh <= 5.0:
+                # Driver complied (stopped)
+                self._dispatch_compliance["complied"] = True
+                if self.active_warning:
+                    self.active_warning["compliance_status"] = "COMPLIED"
+                self._log("dispatch_compliance_met", {"type": "VÉSZLEÁLLÁS", "ui_visible": False})
+                await self.broadcast_snapshot()
+
+        # --- RÖVIDÍTÉS (Short-Turn) compliance ---
+        elif status_tag == "RÖVIDÍTÉS":
+            target_stop = active_warning.get("target_stop")
+            if target_stop:
+                current_stop = tel.get("current_stop")
+                
+                # Track action acknowledgement for RÖVIDÍTÉS
+                # If action was acknowledged, mark it
+                if active_warning.get("action_acknowledged"):
+                    self._dispatch_compliance["action_acknowledged"] = True
+                
+                if current_stop and current_stop != target_stop:
+                    # Check if driver passed the target stop (current_stop changed to a different stop downstream)
+                    # We consider the target stop "passed" if we're at a different stop downstream
+                    # and speed > 5 km/h (moving)
+                    if speed_kmh > 5.0 and not self._dispatch_compliance.get("rovidites_counted", False):
+                        # Simple heuristic: if current_stop != target_stop and we were previously at target_stop,
+                        # the driver passed it. Track with a simple state.
+                        if self._dispatch_compliance.get("was_at_target_stop", False):
+                            self._metric_dispatch_miss += 1
+                            self._dispatch_compliance["rovidites_counted"] = True
+                            if self.active_warning:
+                                self.active_warning["compliance_status"] = "MISSED"
+                            self._log("dispatch_compliance_missed", {
+                                "type": "RÖVIDÍTÉS",
+                                "target_stop": target_stop,
+                                "current_stop": current_stop,
+                                "speed_kmh": speed_kmh,
+                                "ui_visible": False
+                            })
+                            await self.broadcast_snapshot()
+                        elif current_stop == target_stop:
+                            self._dispatch_compliance["was_at_target_stop"] = True
+                            if self.active_warning:
+                                self.active_warning["compliance_status"] = "AT_TARGET"
+                            await self.broadcast_snapshot()
+                
+                # Check for unacknowledged directive at target stop or trip end
+                if not self._dispatch_compliance.get("rovidites_counted", False):
+                    if (current_stop == target_stop or self.trip_ended) and not self._dispatch_compliance.get("action_acknowledged", False):
+                        # Directive was never acknowledged - count as missed
+                        self._metric_dispatch_miss += 1
+                        self._dispatch_compliance["rovidites_counted"] = True
+                        if self.active_warning:
+                            self.active_warning["compliance_status"] = "MISSED"
+                        self._log("dispatch_compliance_missed", {
+                            "type": "RÖVIDÍTÉS",
+                            "target_stop": target_stop,
+                            "current_stop": current_stop,
+                            "reason": "unacknowledged",
+                            "ui_visible": False
+                        })
+                        await self.broadcast_snapshot()
+                    elif current_stop == target_stop and self._dispatch_compliance.get("action_acknowledged", False):
+                        # Driver acknowledged at target stop
+                        if self.active_warning:
+                            self.active_warning["compliance_status"] = "COMPLIED"
+                        self._log("dispatch_compliance_met", {"type": "RÖVIDÍTÉS", "ui_visible": False})
+                        await self.broadcast_snapshot()
+                    elif self.trip_ended and self._dispatch_compliance.get("action_acknowledged", False):
+                        if self.active_warning:
+                            self.active_warning["compliance_status"] = "COMPLIED"
+                        await self.broadcast_snapshot()
+
+    # --------------------------------------------------- Tiered Delay Gates
+    async def _evaluate_tiered_delay_gates(self, tel: Dict[str, Any]) -> None:
+        """Evaluate tiered delay gates (local warnings and AI dispatch gate)."""
+        delay_sec = to_float(tel.get("delay_sec"))
+        if delay_sec is None:
+            return
+
+        # --- Exact KÉSÉS Color Coding (no AI call) ---
+        delay_severity = "normal"
+        if delay_sec is not None:
+            if delay_sec <= -30.0:
+                delay_severity = "early_critical"      # Red
+            elif delay_sec < 180.0:
+                delay_severity = "normal"              # Green
+            elif delay_sec < 300.0:
+                delay_severity = "late_info"           # Cyan
+            else:
+                delay_severity = "late_critical"       # Red
+
+        # --- Tier 1: Subtle Local Warning (|delay| >= 180s) ---
+        tier1_active = abs(delay_sec) >= 180.0
+        if tier1_active != self._delay_gate_tier1_active:
+            self._delay_gate_tier1_active = tier1_active
+            if tier1_active:
+                self._log("delay_tier1_activated", {"delay_sec": delay_sec, "ui_visible": False})
+            else:
+                self._log("delay_tier1_cleared", {"delay_sec": delay_sec, "ui_visible": False})
+            await self.broadcast_snapshot()
+
+        # --- Tier 3: Major Recovery Auto-Clear (delay_sec < 60) ---
+        # Clear any pending delay decision and re-arm Tier 2 on recovery
+        if delay_sec is not None and delay_sec < 60.0:
+            if self.pending_delay_decision is not None:
+                self.pending_delay_decision = None
+                self.awaiting_delay_reason = False
+                self.delay_reason = None
+            self._delay_gate_tier1_active = False
+            self._delay_gate_tier2_armed = True  # Re-arm Tier 2 on recovery
+            self._delay_gate_tier2_fired = False
+            self._log("delay_tier3_recovery", {"delay_sec": delay_sec, "ui_visible": False})
+            await self.broadcast_snapshot()
+
+        # --- Tier 2: First AI Decision Gate ---
+        # Condition: delay_sec >= 300 (5 min late) OR (remaining_runtime > 0 AND delay_sec >= 0.4 * remaining)
+        remaining_runtime = to_float(tel.get("scheduled_runtime_sec"))
+        if remaining_runtime is not None:
+            progress = to_float(tel.get("tour_completion_pct")) or 0.0
+            elapsed_est = remaining_runtime * (progress / 100.0) if progress > 0 else 0.0
+            remaining = remaining_runtime - elapsed_est
+        else:
+            remaining = None
+
+        tier2_condition = (
+            delay_sec >= 300.0 or
+            (remaining is not None and remaining > 0 and delay_sec >= 0.4 * remaining)
+        )
+
+        if tier2_condition and self._delay_gate_tier2_armed and not self._delay_gate_tier2_fired:
+            # Fire Tier 2 gate (50% delay trigger equivalent)
+            self._delay_gate_tier2_armed = False
+            self._delay_gate_tier2_fired = True
+            self._delay_gate_last_fired_trip = self.trip_id
+            self._warned_half = True  # Use existing flag to prevent re-triggering
+            self.awaiting_delay_reason = True
+            self._last_reminder_flash = now()
+            self._log("delay_tier2_fired", {
+                "delay_sec": delay_sec,
+                "remaining_runtime": remaining,
+                "tour_completion_pct": tel.get("tour_completion_pct"),
+                "ui_visible": True
+            })
+            self._log("half_runtime_reached", {
+                "runtime": tel.get("scheduled_runtime_sec"),
+                "progress": tel.get("tour_completion_pct")
+            })
+            await self.broadcast({"type": "delay_reason_flash", "ts": now()})
+            await self.broadcast_snapshot()
+
     # ---------------------------------------------------------------- snapshot
     def get_snapshot(self) -> Dict[str, Any]:
         tel = clone(self.latest_raw or {})
         # Add telemetry_meta for debug page and UI convenience
         delay_sec = tel.get("delay_sec")
+        # Determine delay severity for tiered gates (exact KÉSÉS color coding)
+        delay_severity = "normal"
+        if delay_sec is not None:
+            if delay_sec <= -30.0:
+                delay_severity = "early_critical"      # Red
+            elif delay_sec < 180.0:
+                delay_severity = "normal"              # Green
+            elif delay_sec < 300.0:
+                delay_severity = "late_info"           # Cyan
+            else:
+                delay_severity = "late_critical"       # Red
         telemetry_meta = {
             "delay_display": format_delay(delay_sec),
+            "delay_severity": delay_severity,
+            "delay_tier1_active": self._delay_gate_tier1_active,
+            "delay_tier2_armed": self._delay_gate_tier2_armed,
+            "delay_tier2_fired": self._delay_gate_tier2_fired,
             "next_stops": tel.get("next_stops") or [],
             "in_game_time": tel.get("in_game_time"),
             "route": tel.get("route"),

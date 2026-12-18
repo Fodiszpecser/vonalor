@@ -5,10 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>VONALŐR — Fődiszpécser</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%230d1b2a' rx='6' width='32' height='32'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='16' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" sizes="32x32" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%230d1b2a' rx='6' width='32' height='32'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='16' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Crect fill='%230d1b2a' rx='36' width='180' height='180'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='90' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
 </head>
 <body>
   <div class="app" id="app">
-    <!-- Compact BKK FUTÁR OBU top bar (single row) -->
+    <!-- Compact BKK FUTÁR OBU top bar -->
     <header class="obu-bar focus-panel" id="telemetryTopBar" tabindex="0">
       <div class="obu-brand">
         <span class="obu-brand-mark">BKK FUTÁR</span>
@@ -24,7 +27,7 @@
       </div>
       <div class="obu-cell">
         <span class="obu-label" id="lblDelay">Késés</span>
-        <span class="obu-value mono delay-missing" id="valDelay">--:--</span>
+        <span class="obu-value mono" id="valDelay">--:--</span>
       </div>
       <div class="obu-cell">
         <span class="obu-label" id="lblGameTime">Játékidő</span>
@@ -53,6 +56,7 @@
     <nav class="tabs" aria-label="Fő navigáció">
       <button class="tab-btn active" data-tab="terminal" id="tabBtnTerminal">Terminál</button>
       <button class="tab-btn" data-tab="profile" id="tabBtnProfile">Sofőr akta</button>
+      <button class="tab-btn" data-tab="logbook" id="tabBtnLogbook">Naplókönyv</button>
       <button class="tab-btn" data-tab="settings" id="tabBtnSettings">Beállítások</button>
       <button class="tab-btn" data-tab="telemetry" id="tabBtnTelemetry">Telemetria</button>
     </nav>
@@ -121,6 +125,14 @@
                     <div class="field-label" id="lblAction">Művelet</div>
                     <div class="field-value" id="valActionLabel">—</div>
                   </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblCompliance">Megfelelés</div>
+                    <div class="field-value"><span class="compliance-pill hidden" id="valCompliance"></span></div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblActionAck">Megjegyzés</div>
+                    <div class="field-value"><button class="btn btn-secondary" id="btnAcknowledgeAction" style="display:none;">Megjegyzés</button></div>
+                  </div>
                 </div>
                 <div class="dispatch-message">
                   <div class="field-label" id="lblDispatchMsg">Üzenet</div>
@@ -131,32 +143,32 @@
                 </div>
               </div>
             </div>
-          </div>
 
-          <div class="panel focus-panel" id="incidentPanel" tabindex="0">
-            <div class="panel-header">
-              <h2 id="hdrIncident">Esemény / incidens bejelentése</h2>
-            </div>
-            <div class="incident-grid">
-              <button class="btn btn-secondary incident-btn" data-incident="BREAKDOWN" id="btnIncBreakdown">Műszaki hiba</button>
-              <button class="btn btn-secondary incident-btn" data-incident="DOOR_FAILURE" id="btnIncDoor">Ajtóhiba</button>
-              <button class="btn btn-secondary incident-btn" data-incident="ELECTRONICS_FAILURE" id="btnIncElec">Elektronikai hiba</button>
-              <button class="btn btn-secondary incident-btn" data-incident="CRASH" id="btnIncCrash">Baleset</button>
-              <button class="btn btn-secondary incident-btn" data-incident="ROUTE_CLOSED" id="btnIncRouteClosed">Útlezárás</button>
-            </div>
-            <div class="form-stack">
-              <label class="field-label" for="customIncidentText" id="lblCustomIncident">Egyedi bejelentés</label>
-              <textarea id="customIncidentText" class="input textarea" rows="2" placeholder="Egyedi incidens rövid leírása"></textarea>
-              <label class="field-label" for="incidentNote" id="lblIncidentNote">Megjegyzés</label>
-              <textarea id="incidentNote" class="input textarea" rows="2" placeholder="Megjegyzés (opcionális)"></textarea>
-              <div class="button-row wrap">
-                <button class="btn btn-warning" id="btnSendCustomIncident">Egyedi bejelentés küldése</button>
-                <button class="btn btn-danger" id="btnEndShift">Műszak vége / Értékelés</button>
+            <div class="panel focus-panel" id="incidentPanel" tabindex="0">
+              <div class="panel-header">
+                <h2 id="hdrIncident">Esemény / incidens bejelentése</h2>
               </div>
-              <div class="muted small-note" id="incidentHint">Az AI csak bejelentéskor / döntési kapunál hívódik. Nincs folyamatos AI hívás.</div>
+              <div class="incident-grid">
+                <button class="btn btn-secondary incident-btn" data-incident="BREAKDOWN" id="btnIncBreakdown">Műszaki hiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="DOOR_FAILURE" id="btnIncDoor">Ajtóhiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="ELECTRONICS_FAILURE" id="btnIncElec">Elektronikai hiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="CRASH" id="btnIncCrash">Baleset</button>
+                <button class="btn btn-secondary incident-btn" data-incident="ROUTE_CLOSED" id="btnIncRouteClosed">Útlezárás</button>
+              </div>
+              <div class="form-stack">
+                <label class="field-label" for="customIncidentText" id="lblCustomIncident">Egyedi bejelentés</label>
+                <textarea id="customIncidentText" class="input textarea" rows="2" placeholder="Egyedi incidens rövid leírása"></textarea>
+                <label class="field-label" for="incidentNote" id="lblIncidentNote">Megjegyzés</label>
+                <textarea id="incidentNote" class="input textarea" rows="2" placeholder="Megjegyzés (opcionális)"></textarea>
+                <div class="button-row wrap">
+                  <button class="btn btn-warning" id="btnSendCustomIncident">Egyedi bejelentés küldése</button>
+                  <button class="btn btn-danger" id="btnEndShift">Műszak vége / Értékelés</button>
+                </div>
+                <div class="muted small-note" id="incidentHint">Az AI csak bejelentéskor / döntési kapunál hívódik. Nincs folyamatos AI hívás.</div>
+              </div>
             </div>
-          </div>
 
+          </div>
         </div>
       </section>
 
@@ -278,6 +290,24 @@
         </div>
       </section>
 
+      <!-- LOGBOOK TAB -->
+      <section class="tab-panel" id="tab-logbook">
+        <div class="panel-grid">
+          <div class="panel span-2 focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrLogbook">Naplókönyv</h2>
+              <div class="button-row">
+                <button class="btn btn-primary" id="btnNewLogEntry">Új bejegyzés</button>
+                <button class="btn btn-secondary" id="btnRefreshLogbook">Frissítés</button>
+              </div>
+            </div>
+            <div id="logbookList" class="logbook-list">
+              <div class="muted" id="logbookEmpty">Még nincs bejegyzés. Kattints az "Új bejegyzés" gombra.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- TELEMETRY TAB -->
       <section class="tab-panel" id="tab-telemetry">
         <div class="panel focus-panel" tabindex="0">
@@ -294,6 +324,72 @@
       <div class="footer-left mono">VONALŐR / FUTÁR OBU TERMINAL</div>
       <div class="footer-right muted" id="footerHint">Tablet / LAN használatra. Nincs hang. Nincs folyamatos AI hívás. <a href="/debug" style="color:#f0c24a;">AI debug</a></div>
     </footer>
+  </div>
+
+  <!-- Logbook Entry Modal -->
+  <div class="modal hidden" id="logbookModal" tabindex="-1" role="dialog" aria-labelledby="logbookModalTitle" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="logbookModalTitle">Új naplóbejegyzés</h3>
+        <button class="modal-close" id="logbookModalClose" aria-label="Bezárás">×</button>
+      </div>
+      <form id="logbookForm" class="modal-body">
+        <input type="hidden" id="logbookEntryId" name="entry_id">
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="field-label" for="logbookRoute">Jármű/Vonat</label>
+            <input type="text" id="logbookRoute" name="route" class="input" placeholder="pl. 200E, Volvo 7900">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookBusType">Busz típusa</label>
+            <input type="text" id="logbookBusType" name="bus_type" class="input" placeholder="pl. Volvo 7900, Solaris Urbino">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookStartTime">Indulás</label>
+            <input type="datetime-local" id="logbookStartTime" name="start_time" class="input">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookEndTime">Érkezés</label>
+            <input type="datetime-local" id="logbookEndTime" name="end_time" class="input">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDuration">Időtartam (perc)</label>
+            <input type="number" id="logbookDuration" name="duration_minutes" class="input" min="0" placeholder="pl. 45">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDistance">Távolság (km)</label>
+            <input type="number" id="logbookDistance" name="distance_km" class="input" step="0.1" min="0" placeholder="pl. 12.5">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDelay">Késés (mp)</label>
+            <input type="number" id="logbookDelay" name="delay_sec" class="input" placeholder="pl. 300 (pozitív = késés, negatív = előrébb)">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookIncidents">Incidensek száma</label>
+            <input type="number" id="logbookIncidents" name="incidents_count" class="input" min="0" value="0">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookGrade">Értékelés pontszám</label>
+            <input type="number" id="logbookGrade" name="grade_score" class="input" min="0" max="100" placeholder="pl. 85">
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="logbookNotes">Megjegyzések</label>
+          <textarea id="logbookNotes" name="notes" class="input textarea" rows="4" placeholder="Bármilyen fontos információ az útról..."></textarea>
+        </div>
+        <div class="button-row">
+          <button type="button" class="btn btn-secondary" id="btnCancelLogEntry">Mégse</button>
+          <button type="submit" class="btn btn-primary" id="btnSaveLogEntry">Mentés</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-left mono">VONALŐR / FUTÁR OBU TERMINAL</div>
+    <div class="footer-right muted" id="footerHint">Tablet / LAN használatra. Nincs hang. Nincs folyamatos AI hívás. <a href="/debug" style="color:#f0c24a;">AI debug</a></div>
+  </footer>
   </div>
 
   <script src="/static/app.js"></script>

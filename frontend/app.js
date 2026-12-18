@@ -139,6 +139,7 @@
     setText('brandSub', t('app_name', 'Vonalőr by Fődiszpécser'));
     setText('tabBtnTerminal', t('tab_terminal', 'Terminál'));
     setText('tabBtnProfile', t('tab_profile', 'Sofőr akta'));
+    setText('tabBtnLogbook', t('tab_logbook', 'Naplókönyv'));
     setText('tabBtnSettings', t('tab_settings', 'Beállítások'));
     setText('tabBtnTelemetry', t('tab_telemetry', 'Telemetria'));
 
@@ -207,6 +208,11 @@
     setText('hdrGrades', t('profile_history', 'Korábbi értékelések'));
     setText('gradesEmpty', t('profile_no_grades', 'Még nincs értékelés.'));
 
+    setText('hdrLogbook', t('logbook_title', 'Naplókönyv'));
+    setText('btnNewLogEntry', t('logbook_new_entry', 'Új bejegyzés'));
+    setText('btnRefreshLogbook', t('logbook_refresh', 'Frissítés'));
+    setText('logbookEmpty', t('logbook_empty', 'Még nincs bejegyzés. Kattints az "Új bejegyzés" gombra.'));
+
     setText('hdrSettings', t('settings_title', 'Beállítások'));
     setText('lblApiKey', t('settings_api_key', 'NVIDIA API kulcs'));
     $('cfgApiKey').placeholder = t('settings_api_key_placeholder', 'Hagyd üresen a meglévő kulcs megtartásához');
@@ -221,6 +227,21 @@
     setText('lblHardAccel', t('settings_hard_accel', 'Erős gyorsítás (m/s²)'));
     setText('lblHighLatG', t('settings_high_lat_g', 'Nagy oldalg-erő (g)'));
     setText('btnSaveSettings', t('settings_save', 'Mentés'));
+
+    // Logbook modal
+    setText('logbookModalTitle', t('logbook_new_title', 'Új naplóbejegyzés'));
+    setText('logbookRoute', t('logbook_route', 'Jármű/Vonat'));
+    setText('logbookBusType', t('logbook_bus_type', 'Busz típusa'));
+    setText('logbookStartTime', t('logbook_start_time', 'Indulás'));
+    setText('logbookEndTime', t('logbook_end_time', 'Érkezés'));
+    setText('logbookDuration', t('logbook_duration', 'Időtartam (perc)'));
+    setText('logbookDistance', t('logbook_distance', 'Távolság (km)'));
+    setText('logbookDelay', t('logbook_delay', 'Késés (mp)'));
+    setText('logbookIncidents', t('logbook_incidents', 'Incidensek száma'));
+    setText('logbookGrade', t('logbook_grade', 'Értékelés pontszám'));
+    setText('logbookNotes', t('logbook_notes', 'Megjegyzések'));
+    setText('btnCancelLogEntry', t('logbook_cancel', 'Mégse'));
+    setText('btnSaveLogEntry', t('logbook_save', 'Mentés'));
 
     setText('hdrTelemetry', t('telemetry_title', 'Élő telemetria (utolsó UDP csomag)'));
     setText('footerHint', state.lang === 'en'
@@ -289,6 +310,7 @@
   }
   function renderTelemetryBar() {
     const tel = state.snapshot?.telemetry || {};
+    const meta = state.snapshot?.telemetry_meta || {};
     const route = (tel.route || '').trim() || '—';
     const bus = (tel.bus_type || '').trim() || '—';
     const delaySec = parseDelaySec(tel.delay_sec);
@@ -304,11 +326,26 @@
     // Header cells use .obu-value; keep that class so the value is never replaced by a
     // different box/ellipsis rendering path. Missing value is plain text, never a glyph/tofu.
     const delayMissing = (delaySec === null);
-    delayEl.className = 'obu-value mono ' + (
-      delayMissing ? 'delay-missing' :
-      delaySec > 60 ? 'delay-late' :
-      delaySec < -60 ? 'delay-early' : 'delay-ok'
-    );
+    // Add tiered delay severity classes (exact KÉSÉS color coding)
+    let delayClass = 'obu-value mono ';
+    if (delayMissing) {
+      delayClass += 'delay-missing';
+    } else {
+      const meta = state.snapshot?.telemetry_meta || {};
+      const severity = meta.delay_severity || 'normal';
+      if (severity === 'early_critical') {
+        delayClass += 'delay-early-critical';
+      } else if (severity === 'normal') {
+        delayClass += 'delay-normal';
+      } else if (severity === 'late_info') {
+        delayClass += 'delay-late-info';
+      } else if (severity === 'late_critical') {
+        delayClass += 'delay-late-critical';
+      } else {
+        delayClass += 'delay-ok';
+      }
+    delayEl.className = delayClass;
+    delayEl.textContent = delayDisplay(delaySec);
 
     const gameTimeEl = $('valGameTime');
     if (gameTimeEl) gameTimeEl.textContent = gameTimeDisplay(tel.in_game_hour, tel.in_game_time);
@@ -438,6 +475,42 @@
     // target stop
     const targetStop = trip.custom_stop || warning?.target_stop || showDecision?.target_stop || null;
     setText('valTargetStop', targetStop || '—');
+
+    // action label / message
+    const actionLabel = warning?.action_button_label || showDecision?.action_button_label || (state.lang === 'en' ? 'Acknowledge' : 'Végrehajtva');
+    setText('valActionLabel', actionLabel);
+
+    const msg = warning?.message || showDecision?.dispatch_message || showDecision?.message || '—';
+    setText('valDispatchMessage', msg);
+
+    // Compliance pill
+    const complianceStatus = warning?.compliance_status || null;
+    const complianceEl = $('valCompliance');
+    if (complianceEl) {
+      if (complianceStatus) {
+        let text = '';
+        let cls = 'compliance-pill ';
+        if (complianceStatus === 'COMPLIED' || complianceStatus === 'AT_TARGET') {
+          text = state.lang === 'en' ? 'COMPLIED' : 'TELJESÍTVE';
+          cls += 'compliance-ok';
+        } else if (complianceStatus === 'MISSED') {
+          text = state.lang === 'en' ? 'MISSED' : 'NEM TELJESÍTVE';
+          cls += 'compliance-miss';
+        } else if (complianceStatus === 'AT_TARGET') {
+          text = state.lang === 'en' ? 'AT TARGET' : 'CÉLÁLLÓMÁS';
+          cls += 'compliance-warn';
+        } else if (complianceStatus === 'WAITING') {
+          text = state.lang === 'en' ? 'WAITING...' : 'VÁRAKOZÁS...';
+          cls += 'compliance-wait';
+        }
+        if (text) {
+          complianceEl.textContent = text;
+          complianceEl.className = cls;
+          complianceEl.style.display = 'inline-block';
+        } else {
+          complianceEl.style.display = 'none';
+        }
+      }
 
     // action label / message
     const actionLabel = warning?.action_button_label || showDecision?.action_button_label || (state.lang === 'en' ? 'Acknowledge' : 'Végrehajtva');
@@ -619,6 +692,152 @@
     state.grades = res.grades || [];
     state.incidents = res.incidents || [];
     renderProfile();
+  }
+
+  // -------------------------
+  // Logbook
+  // -------------------------
+  async function loadLogbook() {
+    try {
+      const res = await api('/api/logbook?limit=50');
+      renderLogbook(res.entries || []);
+    } catch (e) {
+      console.error('Failed to load logbook:', e);
+    }
+  }
+
+  function renderLogbook(entries) {
+    const list = $('logbookList');
+    const empty = $('logbookEmpty');
+    if (!list) return;
+    if (!entries || !entries.length) {
+      list.innerHTML = '';
+      if (empty) empty.style.display = 'block';
+      return;
+    }
+    if (empty) empty.style.display = 'none';
+    list.innerHTML = entries.map(entry => {
+      const ts = entry.ts ? new Date(entry.ts * 1000).toLocaleString('hu-HU') : '—';
+      const route = escapeHtml(entry.route || '—');
+      const bus = escapeHtml(entry.bus_type || '—');
+      const start = escapeHtml(entry.start_time || '—');
+      const end = escapeHtml(entry.end_time || '—');
+      const dur = entry.duration_minutes ? `${entry.duration_minutes} perc` : '—';
+      const dist = entry.distance_km ? `${entry.distance_km} km` : '—';
+      const delay = entry.delay_sec != null ? formatDelay(entry.delay_sec) : '—';
+      const incidents = entry.incidents_count != null ? entry.incidents_count : '—';
+      const grade = entry.grade_score != null ? `${entry.grade_score}/100` : '—';
+      const notes = escapeHtml(entry.notes || '');
+      return `
+        <div class="logbook-entry" data-id="${entry.id}">
+          <div class="logbook-entry-header">
+            <div>
+              <div class="logbook-entry-route">${route}</div>
+              <div class="logbook-entry-bus">${bus} • ${ts}</div>
+            </div>
+            <div class="logbook-entry-grade">${grade}</div>
+          </div>
+          <div class="logbook-entry-meta">
+            <span>🕐 ${start} → ${end}</span>
+            <span>⏱ ${dur}</span>
+            <span>📏 ${dist}</span>
+            <span>⏰ ${delay}</span>
+            <span>⚠️ ${incidents}</span>
+          </div>
+          ${notes ? `<div class="logbook-entry-notes">${notes}</div>` : ''}
+          <div class="logbook-entry-footer">
+            <span>ID: ${entry.id}</span>
+            <span>${entry.trip_id ? `Trip: ${entry.trip_id}` : ''}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function openLogbookModal(entry = null) {
+    const modal = $('logbookModal');
+    const title = $('logbookModalTitle');
+    const form = $('logbookForm');
+    form.reset();
+    $('logbookEntryId').value = '';
+    if (entry) {
+      title.textContent = state.lang === 'en' ? 'Edit log entry' : 'Bejegyzés szerkesztése';
+      $('logbookEntryId').value = entry.id;
+      $('logbookRoute').value = entry.route || '';
+      $('logbookBusType').value = entry.bus_type || '';
+      $('logbookStartTime').value = entry.start_time || '';
+      $('logbookEndTime').value = entry.end_time || '';
+      $('logbookDuration').value = entry.duration_minutes || '';
+      $('logbookDistance').value = entry.distance_km || '';
+      $('logbookDelay').value = entry.delay_sec || '';
+      $('logbookIncidents').value = entry.incidents_count || 0;
+      $('logbookGrade').value = entry.grade_score || '';
+      $('logbookNotes').value = entry.notes || '';
+    } else {
+      title.textContent = state.lang === 'en' ? 'New log entry' : 'Új naplóbejegyzés';
+      // Pre-fill from current telemetry if available
+      const tel = state.snapshot?.telemetry || {};
+      if (tel.route) $('logbookRoute').value = tel.route;
+      if (tel.bus_type) $('logbookBusType').value = tel.bus_type;
+      const now = new Date();
+      now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+      $('logbookEndTime').value = now.toISOString().slice(0, 16);
+      const start = new Date(now.getTime() - 3600000);
+      $('logbookStartTime').value = start.toISOString().slice(0, 16);
+      $('logbookDuration').value = '60';
+    }
+    modal.classList.remove('hidden');
+    bringToFront(modal);
+  }
+
+  function closeLogbookModal() {
+    const modal = $('logbookModal');
+    modal.classList.add('hidden');
+  }
+
+  async function saveLogbookEntry(ev) {
+    ev.preventDefault();
+    const form = $('logbookForm');
+    const formData = new FormData(form);
+    const entryId = formData.get('entry_id');
+    const payload = {
+      route: formData.get('route') || '',
+      bus_type: formData.get('bus_type') || '',
+      start_time: formData.get('start_time') || '',
+      end_time: formData.get('end_time') || '',
+      duration_minutes: parseInt(formData.get('duration_minutes') || '0', 10) || null,
+      distance_km: parseFloat(formData.get('distance_km') || '0') || null,
+      delay_sec: parseFloat(formData.get('delay_sec') || '0') || null,
+      incidents_count: parseInt(formData.get('incidents_count') || '0', 10) || 0,
+      grade_score: parseInt(formData.get('grade_score') || '0', 10) || null,
+      notes: formData.get('notes') || '',
+      trip_id: state.snapshot?.trip?.trip_id || null,
+    };
+    // Remove null/empty values
+    Object.keys(payload).forEach(key => {
+      if (payload[key] === null || payload[key] === '' || payload[key] === 0) {
+        delete payload[key];
+      }
+    });
+    // Keep 0 for incidents_count and grade_score if explicitly set
+    if (formData.get('incidents_count') !== null) payload.incidents_count = parseInt(formData.get('incidents_count'), 10);
+    if (formData.get('grade_score') !== null && formData.get('grade_score') !== '') payload.grade_score = parseInt(formData.get('grade_score'), 10);
+
+    try {
+      const url = entryId ? `/api/logbook/${entryId}` : '/api/logbook';
+      const method = entryId ? 'PATCH' : 'POST';
+      const res = await api(url, { method, body: JSON.stringify(payload) });
+      if (res.ok) {
+        closeLogbookModal();
+        await loadLogbook();
+        addLocalNotice(state.lang === 'en' ? 'Log entry saved' : 'Bejegyzés elmentve');
+      } else {
+        const err = await res.json().catch(() => ({ detail: 'Unknown error' }));
+        throw new Error(err.detail || 'Failed to save');
+      }
+    } catch (e) {
+      alert(`${state.lang === 'en' ? 'Error' : 'Hiba'}: ${e.message}`);
+    }
   }
 
   function populateSettingsForm() {
@@ -833,6 +1052,32 @@
     }
   }
 
+  async function acknowledgeAction() {
+    const snap = state.snapshot || {};
+    const warning = snap.active_warning || null;
+    if (!warning || warning.status_tag !== 'RÖVIDÍTÉS') return;
+    
+    state.pending.acknowledge = true;
+    try {
+      // Mark as acknowledged locally immediately
+      if (state.snapshot && state.snapshot.active_warning) {
+        state.snapshot.active_warning.action_acknowledged = true;
+        state.snapshot.active_warning.compliance_status = 'AT_TARGET';
+        renderDispatch();
+      }
+      await api('/api/warning/acknowledge', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'acknowledge' }),
+      });
+      addLocalNotice(t('msg_acknowledged', 'Megjegyzés rögzítve.'));
+    } catch (e) {
+      addLocalNotice(`${t('msg_error', 'Hiba történt.')}: ${e.message}`);
+    } finally {
+      state.pending.acknowledge = false;
+      renderDispatch();
+    }
+  }
+
   async function resetProfile() {
     if (state.pending.profileReset) return;
     const msg = t('profile_reset_confirm', 'Biztosan törlöd a sofőr aktát? Ez nem vonható vissza.');
@@ -867,6 +1112,7 @@
     // refresh data on some tabs
     if (tabName === 'profile') loadProfile().catch(() => {});
     if (tabName === 'settings') { /* keep form */ }
+    if (tabName === 'logbook') loadLogbook().catch(() => {});
   }
 
 
@@ -930,6 +1176,7 @@
     // Resolve warning / end shift
     $('btnResolveWarning').addEventListener('click', resolveWarning);
     $('btnEndShift').addEventListener('click', endShiftGrade);
+    $('btnAcknowledgeAction').addEventListener('click', acknowledgeAction);
 
     // Profile
     $('btnRefreshProfile').addEventListener('click', () => loadProfile().catch(() => {}));
@@ -939,6 +1186,17 @@
 
     // Settings
     $('settingsForm').addEventListener('submit', saveSettings);
+
+    // Logbook
+    $('btnNewLogEntry').addEventListener('click', () => openLogbookModal());
+    $('btnRefreshLogbook').addEventListener('click', () => loadLogbook().catch(() => {}));
+    $('btnCancelLogEntry').addEventListener('click', closeLogbookModal);
+    $('logbookModalClose').addEventListener('click', closeLogbookModal);
+    $('logbookForm').addEventListener('submit', saveLogbookEntry);
+    // Close modal on backdrop click
+    $('logbookModal').addEventListener('click', (e) => {
+      if (e.target === $('logbookModal')) closeLogbookModal();
+    });
 
     // Remove flash class after animation ends so it can retrigger
     $('delayPromptBox').addEventListener('animationend', () => {

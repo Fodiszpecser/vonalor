@@ -63,5 +63,43 @@ class GenericRequest(BaseModel):
     action: str = ""
 
 
+# Logbook models
+class LogbookEntryCreate(BaseModel):
+    trip_id: Optional[str] = None
+    route: Optional[str] = None
+    bus_type: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    duration_minutes: Optional[int] = None
+    distance_km: Optional[float] = None
+    delay_sec: Optional[float] = None
+    incidents_count: Optional[int] = None
+    grade_score: Optional[int] = None
+    notes: str = ""
+    payload: Optional[Dict[str, Any]] = None
+
+
+class LogbookEntryUpdate(BaseModel):
+    notes: Optional[str] = None
+    payload: Optional[Dict[str, Any]] = None
+
+
+class LogbookEntryResponse(BaseModel):
+    id: int
+    ts: float
+    trip_id: Optional[str] = None
+    route: Optional[str] = None
+    bus_type: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    duration_minutes: Optional[int] = None
+    distance_km: Optional[float] = None
+    delay_sec: Optional[float] = None
+    incidents_count: Optional[int] = None
+    grade_score: Optional[int] = None
+    notes: str = ""
+    payload: Dict[str, Any] = {}
+
+
 def as_dict(model: BaseModel) -> Dict[str, Any]:
     return model.model_dump(exclude_none=True)

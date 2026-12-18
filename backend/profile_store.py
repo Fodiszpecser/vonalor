@@ -79,9 +79,31 @@ def init_db() -> None:
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS logbook (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                trip_id TEXT,
+                route TEXT,
+                bus_type TEXT,
+                start_time TEXT,
+                end_time TEXT,
+                duration_minutes INTEGER,
+                distance_km REAL,
+                delay_sec REAL,
+                incidents_count INTEGER,
+                grade_score INTEGER,
+                notes TEXT,
+                payload_json TEXT
+            )
+            """
+        )
         cur.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_grades_ts ON grades(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_incidents_ts ON incidents(ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_logbook_ts ON logbook(ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_logbook_trip ON logbook(trip_id)")
         conn.commit()
     finally:
         conn.close()
@@ -184,6 +206,104 @@ def list_events(limit: int = 50) -> List[Dict[str, Any]]:
         rows = conn.execute(
             "SELECT id, ts, type, payload_json FROM events ORDER BY id DESC LIMIT ?",
             (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            except Exception:
+                item["payload"] = {}
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+# -------------------------
+# Logbook functions
+# -------------------------
+def save_logbook_entry(entry: Dict[str, Any]) -> int:
+    """Save a logbook entry for a completed route."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO logbook(ts, trip_id, route, bus_type, start_time, end_time, 
+                                duration_minutes, distance_km, delay_sec, incidents_count,
+                                grade_score, notes, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _now(),
+                entry.get("trip_id"),
+                entry.get("route"),
+                entry.get("bus_type"),
+                entry.get("start_time"),
+                entry.get("end_time"),
+                entry.get("duration_minutes"),
+                entry.get("distance_km"),
+                entry.get("delay_sec"),
+                entry.get("incidents_count"),
+                entry.get("grade_score"),
+                entry.get("notes"),
+                json.dumps(entry.get("payload") or {}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def list_logbook_entries(limit: int = 50) -> List[Dict[str, Any]]:
+    """List logbook entries, newest first."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, ts, trip_id, route, bus_type, start_time, end_time, duration_minutes, distance_km, delay_sec, incidents_count, grade_score, notes, payload_json FROM logbook ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            except Exception:
+                item["payload"] = {}
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+def get_logbook_entry(entry_id: int) -> Optional[Dict[str, Any]]:
+    """Get a single logbook entry by ID."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT id, ts, trip_id, route, bus_type, start_time, end_time, duration_minutes, distance_km, delay_sec, incidents_count, grade_score, notes, payload_json FROM logbook WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+        except Exception:
+            item["payload"] = {}
+        return item
+    finally:
+        conn.close()
+
+
+def get_logbook_entries_by_trip(trip_id: str) -> List[Dict[str, Any]]:
+    """Get all logbook entries for a specific trip."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, ts, trip_id, route, bus_type, start_time, end_time, duration_minutes, distance_km, delay_sec, incidents_count, grade_score, notes, payload_json FROM logbook WHERE trip_id = ? ORDER BY ts DESC",
+            (trip_id,),
         ).fetchall()
         out = []
         for r in rows:
