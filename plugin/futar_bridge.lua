@@ -152,7 +152,6 @@ local function read_string(candidates)
   local v = read_var(candidates)
   if v == nil then return nil end
   local s = safe_tostring(v)
-  -- Trim
   s = s:gsub("^%s*(.-)%s*$", "%1")
   if s == "" then return nil end
   return s
@@ -209,7 +208,7 @@ local function probe_api_surface()
     local lk = string.lower(k)
     local tokens = {
       "omsi", "duty", "timetable", "schedule", "trip", "stop",
-      "delay", "info", "world", "game", "gettt", "hof"
+      "delay", "info", "world", "game", "gettt", "hof", "ibus", "ibis"
     }
     for _, tok in ipairs(tokens) do
       if lk:find(tok, 1, true) ~= nil then return true end
@@ -218,8 +217,7 @@ local function probe_api_surface()
   end
   scan("_G", function() return _G end, global_filter, 20)
 
-  -- Bounded read-only sample of the real timetable data structures. This is the
-  -- one-shot part that shows where line/tour/trip/stop timing actually lives.
+  -- Bounded read-only sample of the real timetable data structures.
   local sample = {}
   local okLines, lines = pcall(function()
     if omsi and omsi.timetable and omsi.timetable.lines then return omsi.timetable.lines() end
@@ -327,7 +325,6 @@ local function json_escape(str)
   str = str:gsub("\n", "\\n")
   str = str:gsub("\r", "\\r")
   str = str:gsub("\t", "\\t")
-  -- control chars
   str = str:gsub("[%z\1-\31]", function(c)
     return string.format("\\u%04x", string.byte(c))
   end)
@@ -343,7 +340,6 @@ local function is_array(t)
     end
     if k > n then n = k end
   end
-  -- ensure no holes (simple check)
   for i = 1, n do
     if t[i] == nil then return false end
   end
@@ -360,7 +356,6 @@ local function encode_json(v, seen)
     if v ~= v or v == math.huge or v == -math.huge then
       return "null"
     end
-    -- Prefer integer formatting when exact
     if math.floor(v) == v and math.abs(v) < 1e15 then
       return string.format("%.0f", v)
     end
@@ -382,7 +377,6 @@ local function encode_json(v, seen)
       return "[" .. table.concat(parts, ",") .. "]"
     else
       local parts = {}
-      -- deterministic-ish order: collect keys and sort string keys
       local keys = {}
       for k, _ in pairs(v) do keys[#keys + 1] = k end
       table.sort(keys, function(a, b) return safe_tostring(a) < safe_tostring(b) end)
@@ -405,7 +399,6 @@ local prev_speed_mps = nil
 local prev_time_unix = nil
 
 local function get_time_unix()
-  -- Prefer os.time() (seconds). OMSI Lua usually provides os.time.
   local ok, t = pcall(function() return os.time() end)
   if ok and type(t) == "number" then return t end
   return 0
@@ -428,10 +421,6 @@ local function read_speed_kmh()
     "Velocity", "velocity", "Geschwindigkeit", "speed", "Speed", "v_kmh", "V_KMH"
   })
   if v == nil then return 0.0 end
-  -- Some OMSI variables are m/s (Velocity is usually km/h in many buses, but can vary).
-  -- Heuristic: if value is small (< 60) and another km/h-like name missing, still could be m/s.
-  -- But we avoid guessing wrongly; prefer known km/h names. If it came from a generic m/s var, convert.
-  -- We'll handle common case: "Velocity" is km/h in OMSI vehicle vars.
   return v
 end
 
@@ -441,9 +430,7 @@ local function read_speed_limit_kmh()
   })
   if v == nil then return nil end
   if v <= 0 then return nil end
-  -- If it's in m/s (unlikely but possible), convert when very small compared to typical limits.
   if v > 0 and v <= 40 then
-    -- could be either 30 km/h zone or 11 m/s; ambiguous. keep as-is (km/h is more common)
     return v
   end
   return v
@@ -529,7 +516,6 @@ local function read_delay_sec(found)
     local n = safe_number(v)
     if n ~= nil then
       note_found(found, "omsi.var(" .. tostring(name) .. ")", n)
-      -- Heuristic: values are assumed seconds.
       return n
     end
   end
@@ -677,7 +663,6 @@ local function read_scheduled_runtime_sec(found, timing)
     local n = safe_number(v)
     if n ~= nil then
       note_found(found, "omsi.var(" .. tostring(name) .. ")", n)
-      -- Heuristic: if it looks like minutes (e.g. 45) and bus route runtime unlikely in seconds, convert.
       if n > 0 and n < 240 then
         note_found(found, "omsi.var(" .. tostring(name) .. ")*60", n * 60.0)
         return n * 60.0
@@ -751,12 +736,13 @@ local function read_tour_completion_pct(found, timing)
 end
 
 local function read_route()
+  -- Priority 1: IBIS line variables (most reliable for current route display)
   local s = read_string({
     "IBIS_line", "IBIS_Line", "IBIS_Linie", "Linie", "line", "Route", "route", "ActRoute", "schedule_line"
   })
   if s and s ~= "" then return s end
 
-  -- Native openOMSI duty helper fallback (read-only).
+  -- Priority 2: Native openOMSI duty helper fallback (read-only).
   local okDuty, duty = pcall(function()
     if omsi and omsi.duty and omsi.duty.get then
       return omsi.duty.get()
@@ -769,16 +755,25 @@ local function read_route()
     if lineStr ~= "" then return lineStr end
   end
 
+  -- Priority 3: Direct timetable variable
+  local v = read_var({ "timetable_line", "Timetable_Line", "current_line", "Current_Line" })
+  if v ~= nil then
+    local s = safe_tostring(v):gsub("^%s*(.-)%s*$", "%1")
+    if s ~= "" then return s end
+  end
+
   return ""
 end
 
 local function read_bus_type()
+  -- Priority 1: Vehicle type/model variables
   local s = read_string({
-    "Bus_Type", "bus_type", "Vehicle_Type", "vehicle_type", "omsi_bus_type", "model", "BusName"
+    "Bus_Type", "bus_type", "Vehicle_Type", "vehicle_type", "omsi_bus_type", "model", "BusName",
+    "bus_model", "Bus_Model", "vehicle_name", "Vehicle_Name"
   })
   if s and s ~= "" then return s end
 
-  -- Native openOMSI helpers (read-only) fallback.
+  -- Priority 2: Native openOMSI helpers (read-only) fallback.
   local okVeh, veh = pcall(function()
     if omsi and omsi.vehicle then
       return omsi.vehicle()
@@ -799,6 +794,13 @@ local function read_bus_type()
   if okModel then
     local modelStr = safe_tostring(model):gsub("^%s*(.-)%s*$", "%1")
     if modelStr ~= "" then return modelStr end
+  end
+
+  -- Priority 3: License plate or depot info sometimes contains model
+  local v = read_var({ "license_plate", "License_Plate", "Kennzeichen", "depot", "Depot" })
+  if v ~= nil then
+    local s = safe_tostring(v):gsub("^%s*(.-)%s*$", "%1")
+    if s ~= "" then return s end
   end
 
   return ""
@@ -974,7 +976,6 @@ local function read_doors_open()
   for _, name in ipairs(door_vars) do
     local v = read_number({ name })
     if v ~= nil then
-      -- For individual door vars, > 0 means opening/open
       if name:match("Door_%d") or name:match("door_%d") then
         if v > 0.05 then return true end
       else
@@ -985,7 +986,6 @@ local function read_doors_open()
       if b == true then return true end
     end
   end
-  -- If we saw door vars but all closed, return false; if none exist, default false
   return false
 end
 
@@ -994,7 +994,6 @@ local function read_electrics_ok()
   if b ~= nil then return b end
   local n = read_number({ "Elec_Busbar_main", "elec_busbar_main", "Batteriehauptschalter", "battery_main" })
   if n ~= nil then return n > 0.5 end
-  -- Default true when unknown (do not create false alarms)
   return true
 end
 
@@ -1082,7 +1081,6 @@ local function read_ambient_temp_c()
     "ambient_temp_c", "Cabin_Temp", "T_outside", "Temp_Outside"
   })
   if v == nil then return nil end
-  -- sanity range
   if v < -60 or v > 70 then return nil end
   return v
 end
@@ -1184,7 +1182,6 @@ local function collect_telemetry()
   local next_stops = read_next_stops(3, found)
 
   -- Diagnostic probe: report exactly which OMSI timetable/schedule/delay keys are visible.
-  -- This is read-only and sent in the UDP payload under debug_probe so backend/state can show it.
   local probe_names = {}
   local function add_probe(names)
     for _, n in ipairs(names) do probe_names[#probe_names + 1] = n end

@@ -469,6 +469,14 @@
     setText('dispatchMeta', metaParts.join(' | ') || '—');
   }
 
+  function renderAll() {
+    renderConnection();
+    renderTelemetryBar();
+    renderReminders();
+    renderDelayPrompt();
+    renderDispatch();
+  }
+
   // -------------------------
   // WebSocket
   // -------------------------
@@ -515,6 +523,13 @@
 
   function handleWsMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
+
+    // Initial snapshot (sent on connect) has no type field - detect by telemetry + ok presence
+    if (msg.telemetry !== undefined && msg.ok !== undefined) {
+      state.snapshot = msg;
+      renderAll();
+      return;
+    }
 
     // Snapshot messages come as the full snapshot object (type=snapshot)
     if (msg.type === 'snapshot' && msg.telemetry !== undefined) {

@@ -449,6 +449,34 @@ class TelemetryEngine:
     def set_warning(self, warning: Dict[str, Any]) -> None:
         self.active_warning = dict(warning or {})
 
+    def apply_incident_decision(self, incident: Dict[str, Any], decision: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply AI incident decision as an active warning."""
+        warning = {
+            "status_tag": decision.get("status_tag"),
+            "severity": decision.get("severity"),
+            "directive_title": decision.get("directive_title"),
+            "cancels_route": decision.get("cancels_route"),
+            "target_stop": decision.get("target_stop"),
+            "require_user_stop_choice": decision.get("require_user_stop_choice"),
+            "action_button_label": decision.get("action_button_label"),
+            "requires_follow_up": decision.get("requires_follow_up"),
+            "follow_up_hint": decision.get("follow_up_hint"),
+            "dispatch_message": decision.get("dispatch_message"),
+            "message": decision.get("dispatch_message"),
+            "decision": decision.get("decision"),
+            "directive": decision.get("directive"),
+            "directive_text": decision.get("directive_title"),
+            "saveable": decision.get("saveable"),
+            "fallback_used": decision.get("fallback_used"),
+            "fallback_reason": decision.get("fallback_reason"),
+            "incident_type": incident.get("incident_type"),
+            "incident_note": incident.get("note") or incident.get("custom_incident"),
+        }
+        self.active_warning = warning
+        self.set_incident(incident)
+        self._log("incident_decision_applied", {"incident": incident, "decision": decision})
+        return warning
+
     def resolve_warning(self, action: str = "") -> Dict[str, Any]:
         warning = self.active_warning
         if not warning:
@@ -584,14 +612,40 @@ class TelemetryEngine:
             return
         self._warned_half = True
         self.awaiting_delay_reason = True
+        self._last_reminder_flash = now()
         self._log("half_runtime_reached", {"runtime": runtime, "progress": progress})
+
+    async def tick(self) -> None:
+        """Periodic tick (called every second from main.py) for time-based checks."""
+        if self.trip_ended or not self.trip_active or self._graded:
+            return
+        # 30-second delay reason flash re-prompt
+        if self.awaiting_delay_reason:
+            if now() - self._last_reminder_flash >= 30.0:
+                self._last_reminder_flash = now()
+                self._log("delay_reason_flash", {"ui_visible": True})
+                await self.broadcast({"type": "delay_reason_flash", "ts": now()})
 
     # ---------------------------------------------------------------- snapshot
     def get_snapshot(self) -> Dict[str, Any]:
         tel = clone(self.latest_raw or {})
+        # Add telemetry_meta for debug page and UI convenience
+        delay_sec = tel.get("delay_sec")
+        telemetry_meta = {
+            "delay_display": format_delay(delay_sec),
+            "next_stops": tel.get("next_stops") or [],
+            "in_game_time": tel.get("in_game_time"),
+            "route": tel.get("route"),
+            "bus_type": tel.get("bus_type"),
+            "current_stop": tel.get("current_stop"),
+            "tour_completion_pct": tel.get("tour_completion_pct"),
+            "scheduled_runtime_sec": tel.get("scheduled_runtime_sec"),
+            "delay_sec": delay_sec,
+        }
         return {
             "ok": True,
             "telemetry": tel,
+            "telemetry_meta": telemetry_meta,
             "telemetry_debug": {
                 "packet_count": self.packet_count,
                 "latest_ts": self.latest_ts,

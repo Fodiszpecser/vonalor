@@ -12,7 +12,7 @@ def _extract_json_object(text: str) -> str:
     """Extract the first JSON object by brace depth, ignoring parentheses and string contents."""
     if not text:
         return ""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"\(think.*?\)", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     # Strip optional markdown code fences.
     fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if fence_match:
@@ -183,6 +183,24 @@ def _normalize_status_tag(raw: Any, fallback: str = "FOLYTATJA") -> str:
     return aliases.get(s, s)
 
 
+def _normalize_severity(raw: Any, fallback: str = "LOW") -> str:
+    s = _as_text(raw, 20).upper()
+    if not s:
+        return fallback
+    aliases = {
+        "LOW": "LOW",
+        "MEDIUM": "MEDIUM",
+        "HIGH": "HIGH",
+        "CRITICAL": "CRITICAL",
+        "ALACSONY": "LOW",
+        "KÖZEPES": "MEDIUM",
+        "MAGAS": "HIGH",
+        "KRITIKUS": "CRITICAL",
+        "SÚLYOS": "HIGH",
+    }
+    return aliases.get(s, fallback)
+
+
 class AIClient:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
@@ -202,7 +220,7 @@ class AIClient:
     def _record_debug(self, event: Dict[str, Any]) -> None:
         self.debug_events.append(event)
         if len(self.debug_events) > self._debug_max:
-            self.debug_events = self.debug_events[-self._debug_max :]
+            self.debug_events = self.debug_events[-self._debug_max:]
 
     @property
     def _lang(self) -> str:
@@ -233,6 +251,7 @@ class AIClient:
                 "A status_tag szigorúan egyezzen a tényleges utasítással: \"FOLYTATJA\" ha a járat megy tovább (cancels_route: false), "
                 "\"RÖVIDÍTÉS\" csak csonkamenetnél/fordulásnál (cancels_route: true), \"KIÁLLÁS\" amikor garázsba/tárolóba kiáll (cancels_route: true), "
                 "\"VÉSZLEÁLLÁS\" csak azonnali biztonsági megállásnál (cancels_route: true). "
+                "severity skálázása: LOW=információs/megjegyzés, MEDIUM=működési zavar (ellenőrzés szükséges), HIGH=komoly hiba/veszélyeztetés (csonkamenet/kiállítás), CRITICAL=azonnali életveszély (VÉSZLEÁLLÁS). "
                 "Kötelező rádiós minták (hangnem/referencia): "
                 "Kisebb hiba: \"Központ: vettem, nem prioritás. Ha a fék és a kormányzás rendben van, folytassa a járatot a végállomásig, ott jelezze.\" "
                 "Csonkamenet: \"Központ: a késés nem hozható be. A(z) [megálló] megállóig közlekedik, ott utasleszállítás után forduljon vissza.\" "
@@ -247,24 +266,39 @@ class AIClient:
         schema = (
             " JSON schema (all keys required): {"
             "\"status_tag\": string (one of FOLYTATJA|RÖVIDÍTÉS|KIÁLLÁS|VÉSZLEÁLLÁS or another clear short Hungarian ops tag),"
+            "\"severity\": string (one of LOW|MEDIUM|HIGH|CRITICAL),"
             "\"directive_title\": string (2-5 szavas, konkrét intézkedés az adott helyzetre/hibára; ne használj példaszöveget, ne másolj sablont),"
             "\"cancels_route\": boolean,"
             "\"target_stop\": string|null,"
             "\"require_user_stop_choice\": boolean,"
             "\"action_button_label\": string (short dynamic button label matching the order),"
+            "\"requires_follow_up\": boolean,"
+            "\"follow_up_hint\": string|null,"
             "\"dispatch_message\": string (realistic Hungarian BKK/Volán TETRA/control radio order from Központ)"
             "}"
         )
 
         autonomy = (
-            " Tactical autonomy rules: assess safety and operability proportionally. "
-            "Troubleshoot like a real dispatcher: if a defect is minor/non-blocking and safe to continue (e.g. one door leaf issue, passenger info fault, minor electronics glitch), you may order isolation/bypass and continue service, or continue to end of shift/depot inspection; do NOT overreact. "
-            "Immediate stop/evacuation only for real danger (fire/smoke, brake/steering loss, major collision, fuel/leak hazard, door unsafe to move). "
-            "For delays: weigh delay_sec against remaining runtime (scheduled_runtime_sec * (1 - tour_completion_pct/100)). "
-            "Do NOT absurdly cancel/short-turn at >=85% completion if finishing route and cutting layover is operationally better; order smart short-turn when large delay early would destroy the return departure. "
-            "If you need a short-turn but next_stops is empty/unusable, set require_user_stop_choice=true and target_stop=null (driver picks locally; no follow-up AI call). "
-            "If driver history shows recurring speeding/harsh braking/self-inflicted delays, be sharper and more skeptical in your order. "
-            "Write dispatch_message in terse realistic Hungarian radio style (önözés, operational)."
+            " TACTICAL AUTONOMY RULES (assess safety & operability proportionally, no overreaction, no recklessness): "
+            "1) MINOR / NON-BLOCKING DEFECTS (single door-leaf glitch, passenger display/IBIS fault, minor rattle, non-critical sensor/acronym warning): "
+            "   autonomously order ISOLATION/BYPASS and CONTINUE SERVICE (FOLYTATJA, cancels_route: false, severity: LOW/MEDIUM), "
+            "   or continue to terminus for end-of-shift inspection. Do NOT cancel a route for trivial issues. "
+            "2) OPERATIONAL DEGRADATION / SEVERE DELAY: weigh delay_sec against remaining_runtime_sec "
+            "   (scheduled_runtime_sec - elapsed_runtime_sec) and tour_completion_pct: "
+            "   - If >= 85% complete AND safe, PREFER finishing route and cutting layover time instead of absurd late short-turn. "
+            "   - If early/mid-route with large delay that would destroy the return departure, autonomously order SMART SHORT-TURN "
+            "     (RÖVIDÍTÉS, cancels_route: true, severity: HIGH) and PICK THE BEST SPECIFIC STOP FROM next_stops as target_stop. "
+            "   - Only set require_user_stop_choice: true when next_stops is empty/unusable. "
+            "3) ESCALATING / CRITICAL DANGER (fire, smoke, brake/steering loss, major collision, fuel/air leak, door unsafe to move): "
+            "   autonomously order IMMEDIATE SAFETY STOP & EVACUATION (VÉSZLEÁLLÁS, cancels_route: true, severity: CRITICAL). "
+            "4) GARAGE PULL-OUT (unrepairable non-emergency breakdown, A/C failure in extreme heat with distressed passengers, unsafe vehicle): "
+            "   order KIÁLLÁS (cancels_route: true, severity: HIGH). "
+            "5) DRIVER HISTORY: if driver history shows recurring speeding/harsh braking/self-inflicted delays, be sharper and more skeptical in your order. "
+            "6) SEVERITY MAPPING: LOW = informational/note; MEDIUM = operational degradation (check needed); "
+            "   HIGH = serious fault/endangerment (short-turn/pull-out); CRITICAL = immediate life threat (emergency stop). "
+            "7) FOLLOW-UP: set requires_follow_up=true only when a physical check/bypass action is needed at next stop/depot "
+            "(e.g. door isolation verification, brake test, electronics reset). Set follow_up_hint to a short specific instruction. "
+            "8) Write dispatch_message in terse realistic Hungarian radio style (önözés, operational)."
         )
 
         if mode == "delay":
@@ -422,9 +456,11 @@ class AIClient:
         next_stops = _normalize_next_stops((result.get("_context_next_stops") or []))
         # Required keys for ops responses: missing/empty => fallback (handled by caller).
         raw_status = result.get("status_tag")
+        raw_severity = result.get("severity")
         raw_title = result.get("directive_title")
         raw_message = result.get("dispatch_message")
         status_tag_text = _as_text(raw_status, 40)
+        severity_text = _as_text(raw_severity, 20)
         directive_title = _as_text(raw_title, 80)
         dispatch_message = _as_text(raw_message, 1000)
         if not status_tag_text or not directive_title or not dispatch_message:
@@ -438,6 +474,7 @@ class AIClient:
             raise ValueError("missing_required_keys:" + ",".join(missing))
 
         status_tag = _normalize_status_tag(status_tag_text, "FOLYTATJA")
+        severity = _normalize_severity(severity_text, "LOW")
         cancels_route = _as_bool(result.get("cancels_route"), False)
         target_stop = result.get("target_stop")
         if isinstance(target_stop, str):
@@ -445,6 +482,12 @@ class AIClient:
         else:
             target_stop = None
         require_user_stop_choice = _as_bool(result.get("require_user_stop_choice"), False)
+        requires_follow_up = _as_bool(result.get("requires_follow_up"), False)
+        follow_up_hint = result.get("follow_up_hint")
+        if isinstance(follow_up_hint, str):
+            follow_up_hint = follow_up_hint.strip() or None
+        else:
+            follow_up_hint = None
 
         # If AI picked a stop not in provided list, force local choice (no guessing).
         if target_stop and next_stops and target_stop not in next_stops:
@@ -495,11 +538,14 @@ class AIClient:
 
         return {
             "status_tag": status_tag,
+            "severity": severity,
             "directive_title": directive_title,
             "cancels_route": cancels_route,
             "target_stop": target_stop,
             "require_user_stop_choice": require_user_stop_choice,
             "action_button_label": action_button_label,
+            "requires_follow_up": requires_follow_up,
+            "follow_up_hint": follow_up_hint,
             "dispatch_message": dispatch_message,
             # compatibility
             "decision": decision,
@@ -525,14 +571,18 @@ class AIClient:
 
         if severe and target:
             status_tag = "RÖVIDÍTÉS"
+            severity = "HIGH"
             directive_title = "Csonkamenet fordulóig"
             cancels_route = True
             require_choice = False
             action = "Új járat" if lang == "hu" else "New trip"
             msg = (f"Központ: {int(delay_sec)} s késés, a hátralévő menetidővel nem hozható be. {target} megállóig közlekedjen, ott utascsere, forduljon vissza."
                    if lang == "hu" else f"Control: {int(delay_sec)} s delay unrecoverable. Run to {target}, disembark, short-turn.")
+            requires_follow_up = False
+            follow_up_hint = None
         elif severe and not target:
             status_tag = "KIÁLLÁS"
+            severity = "HIGH"
             directive_title = "Megálló választása szükséges"
             cancels_route = True
             require_choice = True
@@ -540,8 +590,11 @@ class AIClient:
             action = "Megálló mentése" if lang == "hu" else "Save stop"
             msg = ("Központ: a késés nem hozható be, érvényes fordulómegálló nem érhető el. Válasszon megállót a helyi listából, ott utascsere és fordulás."
                    if lang == "hu" else "Control: delay unrecoverable and no valid short-turn stop available. Select a stop locally, then short-turn.")
+            requires_follow_up = False
+            follow_up_hint = None
         else:
             status_tag = "FOLYTATJA"
+            severity = "LOW"
             directive_title = "Menet folytatása"
             cancels_route = False
             require_choice = False
@@ -549,14 +602,19 @@ class AIClient:
             action = "Vettem" if lang == "hu" else "Acknowledged"
             msg = ("Központ: vettem. Folytassa az útvonalon, a késést ne növelje, biztonságosan tartsa a menetrendet."
                    if lang == "hu" else "Control: continue service. Do not increase delay; keep timetable safely.")
+            requires_follow_up = False
+            follow_up_hint = None
 
         return {
             "status_tag": f"OFFLINE {status_tag}",
+            "severity": severity,
             "directive_title": directive_title,
             "cancels_route": cancels_route,
             "target_stop": target,
             "require_user_stop_choice": require_choice,
             "action_button_label": action,
+            "requires_follow_up": requires_follow_up,
+            "follow_up_hint": follow_up_hint,
             "dispatch_message": msg,
             "decision": "SHORT_TURN" if (cancels_route and target) else ("CANCEL_AND_WAIT" if (cancels_route and not target) else "CONTINUE"),
             "directive": "NEXT_STOP" if (cancels_route and target) else ("CUSTOM" if cancels_route else "CONTINUE_SERVICE"),
@@ -597,11 +655,14 @@ class AIClient:
         if incident_type == "CRASH" or has_severe_keyword:
             return {
                 "status_tag": "OFFLINE VÉSZLEÁLLÁS",
+                "severity": "CRITICAL",
                 "directive_title": "Azonnali biztonsági megállás",
                 "cancels_route": True,
                 "target_stop": None,
                 "require_user_stop_choice": False,
                 "action_button_label": "Megálltam",
+                "requires_follow_up": False,
+                "follow_up_hint": None,
                 "dispatch_message": "Központ: azonnal álljon meg biztonságos helyen, veszély esetén áramtalanítson, utasokat biztonságba. További intézkedésig ne induljon." if lang == "hu" else "Control: stop immediately in a safe place, secure vehicle/passengers. Do not proceed until further instructions.",
                 "decision": "CANCEL_AND_WAIT",
                 "directive": "STOP_NOW",
@@ -614,11 +675,14 @@ class AIClient:
         # Minor/non-critical fallback default: continue service, inspect later.
         return {
             "status_tag": "OFFLINE FOLYTATJA",
+            "severity": "LOW",
             "directive_title": "Menet folytatása, ellenőrzés később",
             "cancels_route": False,
             "target_stop": None,
             "require_user_stop_choice": False,
             "action_button_label": "Rendben",
+            "requires_follow_up": False,
+            "follow_up_hint": None,
             "dispatch_message": "Központ: vettem, nem prioritás. Ha a jármű biztonságosan üzemel, folytassa a járatot. Nap végén a telephelyen vizsgálják meg." if lang == "hu" else "Control: received, not priority. If vehicle is safe to operate, continue service. Inspect at depot end of shift.",
             "decision": "CONTINUE",
             "directive": "CONTINUE_SERVICE",

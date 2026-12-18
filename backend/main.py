@@ -86,8 +86,18 @@ engine: TelemetryEngine | None = None
 _udp_task_started = False
 
 
-async def broadcast_event(event_type: str, payload: Dict[str, Any]) -> None:
-    # All WS messages include a top-level type for easy client handling
+async def broadcast_event(event_type: str, payload: Dict[str, Any] = None) -> None:
+    # Support both calling conventions:
+    # 1. broadcast_event("type", payload) - from main.py
+    # 2. broadcast_event({"type": "snapshot", ...}) - from telemetry_engine
+    if isinstance(event_type, dict) and payload is None:
+        # Called with single message dict
+        msg = dict(event_type)
+        msg.setdefault("ts", time.time())
+        await ws_manager.broadcast(msg)
+        return
+
+    # Original two-arg calling convention
     msg = {"type": event_type, "payload": payload, "ts": time.time()}
     # For snapshot messages, also merge snapshot at top-level for convenience
     if event_type == "snapshot" and isinstance(payload, dict):
@@ -524,3 +534,16 @@ async def get_ai_debug(limit: int = 20) -> Dict[str, Any]:
 async def clear_ai_debug() -> Dict[str, Any]:
     _ai().clear_debug_events()
     return {"ok": True}
+
+
+# -------------------- Debug: Telemetry replay --------------------
+@app.post("/api/debug/telemetry/replay")
+async def replay_telemetry(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Accept a raw UDP-like telemetry packet and feed it into the engine for debug/replay.
+    This is read-only and does not persist anything; it just runs normalization and gates.
+    """
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be a JSON object")
+    await _engine().handle_packet(payload, addr=("replay", 0))
+    return {"ok": True, "state": _engine().get_snapshot()}

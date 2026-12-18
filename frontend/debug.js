@@ -125,16 +125,18 @@
   function renderTelemetry(snap) {
     const dbg = snap?.telemetry_debug || {};
     const tel = snap?.telemetry || {};
-    telKeys.textContent = pretty(dbg.raw_udp_keys ?? []);
-    telDelayRaw.textContent = pretty(dbg.delay_related_raw ?? {});
-    telProbe.textContent = pretty(dbg.plugin_debug_probe ?? null);
+    const meta = snap?.telemetry_meta || {};
+    const normalized = dbg.normalized || {};
+    telKeys.textContent = pretty(dbg.latest_raw_keys ?? []);
+    telDelayRaw.textContent = pretty(dbg.latest_delay_keys ?? {});
+    telProbe.textContent = pretty(dbg.debug_probe ?? null);
     telNormalized.textContent = pretty({
-      delay_sec: dbg.normalized_delay_sec ?? tel.delay_sec ?? null,
-      delay_display: snap?.telemetry_meta?.delay_display ?? '—',
-      scheduled_runtime_sec: dbg.normalized_scheduled_runtime_sec ?? tel.scheduled_runtime_sec ?? null,
-      tour_completion_pct: dbg.normalized_tour_completion_pct ?? tel.tour_completion_pct ?? null,
-      next_stops: dbg.normalized_next_stops ?? snap?.telemetry_meta?.next_stops ?? [],
-      in_game_time: dbg.normalized_in_game_time ?? tel.in_game_time ?? null,
+      delay_sec: normalized.delay_sec ?? tel.delay_sec ?? null,
+      delay_display: meta.delay_display ?? '—',
+      scheduled_runtime_sec: normalized.scheduled_runtime_sec ?? tel.scheduled_runtime_sec ?? null,
+      tour_completion_pct: normalized.tour_completion_pct ?? tel.tour_completion_pct ?? null,
+      next_stops: meta.next_stops ?? tel.next_stops ?? [],
+      in_game_time: normalized.in_game_time ?? tel.in_game_time ?? null,
     });
   }
 
