@@ -636,7 +636,9 @@
     $('cfgHighLatG').value = th.high_lateral_g ?? 0.35;
 
     const keyStatus = $('apiKeyStatus');
-    if (c.nvidia_api_key_set) {
+    // Backend returns nvidia_api_key_configured, not nvidia_api_key_set
+    const keyConfigured = c.nvidia_api_key_configured || c.nvidia_api_key_set;
+    if (keyConfigured) {
       keyStatus.textContent = `${t('settings_api_key_set', 'Kulcs beállítva')}${c.nvidia_api_key_masked ? ` (${c.nvidia_api_key_masked})` : ''}`;
       keyStatus.style.color = '#9ad07f';
     } else {

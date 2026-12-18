@@ -9,7 +9,8 @@ import httpx
 
 
 def _extract_json_object(text: str) -> str:
-    """Extract the first JSON object by brace depth, ignoring parentheses and string contents."""
+    """Extract the first JSON object by brace depth, ignoring parentheses and string contents.
+    More robust: tries multiple strategies if the primary extraction fails."""
     if not text:
         return ""
     cleaned = re.sub(r"\(think.*?\)", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
@@ -18,34 +19,57 @@ def _extract_json_object(text: str) -> str:
     if fence_match:
         cleaned = fence_match.group(1).strip()
 
+    # Strategy 1: Find first '{' and track brace depth (handles nested objects)
     start = cleaned.find("{")
-    if start == -1:
-        return cleaned.strip()
+    if start != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(cleaned)):
+            ch = cleaned[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return cleaned[start:i + 1].strip()
 
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(cleaned)):
-        ch = cleaned[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return cleaned[start:i + 1].strip()
-    # No balanced closing brace found; return from first '{' and let json.loads decide.
-    return cleaned[start:].strip()
+    # Strategy 2: Fallback - find last '}' and extract from first '{' to last '}'
+    # This handles cases where there's trailing text after the JSON
+    last_brace = cleaned.rfind("}")
+    if start != -1 and last_brace != -1 and last_brace > start:
+        candidate = cleaned[start:last_brace + 1]
+        # Validate it parses
+        try:
+            json.loads(candidate)
+            return candidate.strip()
+        except json.JSONDecodeError:
+            pass
+
+    # Strategy 3: Progressive truncation from the end
+    if start != -1:
+        for end in range(len(cleaned) - 1, start, -1):
+            if cleaned[end] == "}":
+                candidate = cleaned[start:end + 1]
+                try:
+                    json.loads(candidate)
+                    return candidate.strip()
+                except json.JSONDecodeError:
+                    continue
+
+    # No valid JSON found; return from first '{' and let json.loads decide
+    return cleaned[start:].strip() if start != -1 else cleaned.strip()
 
 
 def _strip_think_and_fences(text: str) -> str:
@@ -130,7 +154,7 @@ def _sanitize_dispatch_message_hu(text: str) -> str:
         return f"{prefix} a végállomásig"
 
     out = re.sub(
-        r"\b(folytassa(?:\s+\w+){0,4}|közlekedik(?:\s+\w+){0,4}|menjen(?:\s+\w+){0,4}|vigye(?:\s+\w+){0,4}))\s+a végállomáson\b",
+        r"\b(folytassa(?:\s+\w+){0,4}|közlekedik(?:\s+\w+){0,4}|menjen(?:\s+\w+){0,4}|vigye(?:\s+\w+){0,4})\s+a végállomáson\b",
         _fix_vegallomas,
         out,
         flags=re.IGNORECASE,
@@ -380,7 +404,8 @@ class AIClient:
         debug["request"] = {"url": url, "headers": headers, "body": body}
 
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            # Increase timeout for slow API responses (especially grading with large prompts)
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(url, headers={
                     "Authorization": f"Bearer {api_key}",
                     "Accept": "application/json",

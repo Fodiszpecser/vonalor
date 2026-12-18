@@ -176,9 +176,21 @@ class TelemetryEngine:
             except Exception as exc:
                 print(f"[telemetry] log callback failed: {exc}")
 
-    async def broadcast(self, message: Dict[str, Any]) -> None:
+    async def broadcast(self, event_type: str, payload: Dict[str, Any] = None) -> None:
+        """Support both calling conventions:
+        - broadcast({"type": "snapshot", ...}) - single message dict
+        - broadcast("grade_result", {...}) - event_type + payload
+        """
         if self.on_broadcast:
-            await self.on_broadcast(clone(message))
+            if isinstance(event_type, dict) and payload is None:
+                # Single message dict
+                msg = clone(event_type)
+            else:
+                # event_type + payload
+                msg = {"type": event_type, "payload": payload or {}, "ts": time.time()}
+                if payload:
+                    msg.update(payload)
+            await self.on_broadcast(msg)
 
     async def broadcast_snapshot(self) -> None:
         await self.broadcast({"type": "snapshot", **self.get_snapshot()})
