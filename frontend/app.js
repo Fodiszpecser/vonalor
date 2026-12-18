@@ -47,9 +47,16 @@
 
 
 
+  function parseDelaySec(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    return n;
+  }
+
   function delayDisplay(delaySec) {
-    if (delaySec === null || delaySec === undefined || Number.isNaN(Number(delaySec))) return '—';
-    const v = Number(delaySec);
+    const v = parseDelaySec(delaySec);
+    if (v === null) return '--:--';
     const sign = v >= 0 ? '+' : '-';
     const abs = Math.abs(Math.round(v));
     const m = Math.floor(abs / 60);
@@ -97,8 +104,12 @@
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
     if (!res.ok) {
-      const detail = data?.detail || data?.message || `HTTP ${res.status}`;
-      throw new Error(detail);
+      const detail = data?.detail || data?.message || data?.error || `HTTP ${res.status}`;
+      const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+      err.status = res.status;
+      err.detail = detail;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -178,10 +189,6 @@
     setText('incidentHint', state.lang === 'en'
       ? 'AI is called only on report/decision/grading gates. No continuous AI calls.'
       : 'Az AI csak bejelentéskor / döntési kapunál / értékeléskor hívódik. Nincs folyamatos AI hívás.');
-
-    setText('hdrLog', t('log_title', 'Eseménynapló'));
-    setText('btnClearLogView', state.lang === 'en' ? 'Refresh view' : 'Nézet frissítése');
-    setText('logEmpty', t('log_empty', 'Még nincs naplóbejegyzés.'));
 
     setText('hdrProfile', t('profile_title', 'Sofőr akta'));
     setText('btnRefreshProfile', state.lang === 'en' ? 'Refresh' : 'Frissítés');
@@ -284,7 +291,7 @@
     const tel = state.snapshot?.telemetry || {};
     const route = (tel.route || '').trim() || '—';
     const bus = (tel.bus_type || '').trim() || '—';
-    const delaySec = (typeof tel.delay_sec === 'number') ? tel.delay_sec : null;
+    const delaySec = parseDelaySec(tel.delay_sec);
     const completion = (typeof tel.tour_completion_pct === 'number') ? tel.tour_completion_pct : null;
     const stop = (tel.current_stop || '').trim() || '—';
     const nextStops = Array.isArray(tel.next_stops) ? tel.next_stops.filter(Boolean) : [];
@@ -294,8 +301,11 @@
 
     const delayEl = $('valDelay');
     delayEl.textContent = delayDisplay(delaySec);
-    delayEl.className = 'metric-value mono ' + (
-      delaySec === null ? '' :
+    // Header cells use .obu-value; keep that class so the value is never replaced by a
+    // different box/ellipsis rendering path. Missing value is plain text, never a glyph/tofu.
+    const delayMissing = (delaySec === null);
+    delayEl.className = 'obu-value mono ' + (
+      delayMissing ? 'delay-missing' :
       delaySec > 60 ? 'delay-late' :
       delaySec < -60 ? 'delay-early' : 'delay-ok'
     );
@@ -377,10 +387,10 @@
 
     // custom stop box
     show('customStopBox', awaitingCustom && !!decision);
-    $('btnSaveCustomStop').disabled = state.pending.customStop;
     if (awaitingCustom && trip.custom_stop && !$('customStopInput').value) {
       $('customStopInput').value = trip.custom_stop;
     }
+    syncCustomStopButton();
 
     const hasContent = !!(decision || warning);
     $('dispatchEmpty').classList.toggle('hidden', hasContent);
@@ -457,172 +467,6 @@
       metaParts.push(reason ? `FALLBACK: ${reason}` : 'FALLBACK');
     }
     setText('dispatchMeta', metaParts.join(' | ') || '—');
-  }
-
-  function renderLog() {
-    const log = (state.snapshot?.event_log || []).slice().reverse();
-    const container = $('eventLog');
-    if (!log.length) {
-      container.innerHTML = `<div class="muted" id="logEmpty">${escapeHtml(t('log_empty', 'Még nincs naplóbejegyzés.'))}</div>`;
-      return;
-    }
-    const fallbackGameTime = gameTimeLabel();
-    container.innerHTML = log.map(entry => {
-      // Show ONLY in-game time in event log entries.
-      const ts = entry.game_time || fallbackGameTime || '--:--';
-      const type = String(entry.type || 'event');
-      const payload = entry.payload || {};
-      const msg = formatLogMessage(type, payload);
-      const sev = logSeverity(type, payload);
-      return `
-        <div class="log-entry ${sev}">
-          <span class="log-time">${escapeHtml(ts)}</span>
-          <span class="log-type">${escapeHtml(type)}</span>
-          <span class="log-msg">${escapeHtml(msg)}</span>
-        </div>
-      `;
-    }).join('');
-  }
-
-  function logSeverity(type, payload) {
-    if (type === 'delay_trigger' || type === 'incident_reported' || type === 'incident_decision') return 'sev-error';
-    if (type === 'warning_resolved' || type === 'grade_completed') return 'sev-warn';
-    if (type === 'metric') {
-      const k = payload.kind || '';
-      if (k === 'speeding' || k === 'hard_brake' || k === 'high_lateral_g' || k === 'early_departure') return 'sev-warn';
-    }
-    if (type === 'reminder') return 'sev-warn';
-    if (type === 'dispatch') return 'sev-warn';
-    return '';
-  }
-
-  function formatLogMessage(type, payload) {
-    const p = payload || {};
-    switch (type) {
-      case 'delay_trigger':
-        return `${state.lang === 'en' ? '50%+ delay trigger' : '50%+ késés trigger'}: delay=${Math.round(Number(p.delay_sec || 0))}s / sched=${Math.round(Number(p.scheduled_runtime_sec || 0))}s`;
-      case 'delay_reason_selected':
-        return `${state.lang === 'en' ? 'Delay reason' : 'Késés oka'}: ${p.reason || ''}`;
-      case 'delay_reason_flash':
-        return state.lang === 'en' ? 'Delay reason prompt re-flashed (30s unanswered)' : 'Késés oka prompt újra villant (30s nincs válasz)';
-      case 'delay_decision': {
-        const d = p.decision || {};
-        return `${t(`decision_${d.decision || ''}`, d.decision || '')} | ${d.dispatch_message || ''}`;
-      }
-      case 'dispatch':
-        return p.message || '';
-      case 'incident_reported': {
-        const inc = p.incident || {};
-        return `${inc.incident_type || 'INCIDENT'} ${inc.custom_incident || ''} ${inc.note || ''}`.trim();
-      }
-      case 'incident_decision': {
-        const d = p.decision || {};
-        return `${t(`directive_${d.directive || ''}`, d.directive || '')} | ${d.dispatch_message || ''}`;
-      }
-      case 'warning_resolved':
-        return state.lang === 'en' ? 'Warning resolved by driver action' : 'Utasítás lezárva sofőr művelettel';
-      case 'custom_stop_selected':
-        return `${state.lang === 'en' ? 'Custom stop selected' : 'Kézi megálló választva'}: ${p.target_stop || ''}`;
-      case 'grade_completed':
-        return `${state.lang === 'en' ? 'Grade completed' : 'Értékelés elkészült'} (${p.reason || ''}) score=${p.score ?? '—'}`;
-      case 'metric':
-        return p.message || p.kind || 'metric';
-      case 'reminder':
-        return p.message || p.id || 'reminder';
-      case 'trip_reset':
-        return `${state.lang === 'en' ? 'Trip reset' : 'Menet reset'} (${p.reason || ''}) ${p.route ? 'route=' + p.route : ''}`.trim();
-      case 'trip_rollover':
-        return `${state.lang === 'en' ? 'Route changed' : 'Viszonylat váltás'}: ${p.from_route || ''} → ${p.to_route || ''}`;
-      case 'config_updated':
-        return `${state.lang === 'en' ? 'Config updated' : 'Beállítás mentve'}`;
-      case 'profile_reset':
-        return state.lang === 'en' ? 'Driver profile reset' : 'Sofőr akta törölve';
-      case 'udp_started':
-        return `${state.lang === 'en' ? 'UDP listener started' : 'UDP figyelő elindult'} :${p.port || ''}`;
-      case 'server_started':
-        return `${state.lang === 'en' ? 'Server started' : 'Szerver elindult'}`;
-      default:
-        return p.message || JSON.stringify(p).slice(0, 180);
-    }
-  }
-
-  function renderTelemetryJson() {
-    const tel = state.snapshot?.telemetry;
-    const el = $('telemetryJson');
-    if (!tel || Object.keys(tel).length === 0) {
-      el.textContent = t('telemetry_empty', 'Még nem érkezett telemetria.');
-      return;
-    }
-    el.textContent = JSON.stringify(tel, null, 2);
-  }
-
-  function renderProfile() {
-    const p = state.profile || {};
-    setText('profileOverall', p.overall_rating || '—');
-    setText('profileRuns', String(p.total_runs ?? 0));
-    setText('profileAvg', p.average_score === null || p.average_score === undefined ? '—' : String(p.average_score));
-    setText('profileUpdated', p.updated_at ? (state.lang === 'en' ? 'Saved' : 'Mentve') : '—');
-    setText('profileNote', p.notes || '—');
-
-    renderList('profileRecurring', p.recurring_issues || [], state.lang === 'en' ? 'No recurring issues.' : 'Nincs visszatérő hiba.');
-    renderList('profileStrengths', p.strengths || [], state.lang === 'en' ? 'No strengths recorded.' : 'Nincs rögzített erősség.');
-
-    renderGrades();
-  }
-
-  function renderList(containerId, items, emptyText) {
-    const el = $(containerId);
-    const arr = Array.isArray(items) ? items.filter(x => String(x).trim()) : [];
-    if (!arr.length) {
-      el.innerHTML = `<li class="empty">${escapeHtml(emptyText)}</li>`;
-      return;
-    }
-    el.innerHTML = arr.map(item => `<li>${escapeHtml(String(item))}</li>`).join('');
-  }
-
-  function renderGrades() {
-    const container = $('gradesList');
-    const grades = state.grades || [];
-    if (!grades.length) {
-      container.innerHTML = `<div class="muted" id="gradesEmpty">${escapeHtml(t('profile_no_grades', 'Még nincs értékelés.'))}</div>`;
-      return;
-    }
-    container.innerHTML = grades.map(g => {
-      const details = g.details || {};
-      const score = details.score ?? g.score ?? '—';
-      const rating = details.rating || g.rating || '';
-      const summary = details.summary || g.summary || '';
-      const critique = Array.isArray(details.critique) ? details.critique : [];
-      const actions = Array.isArray(details.action_items) ? details.action_items : [];
-      return `
-        <div class="grade-card">
-          <div class="grade-head">
-            <div class="grade-score">${escapeHtml(String(score))}/100</div>
-            <div class="grade-rating">${escapeHtml(String(rating))}</div>
-          </div>
-          <div class="grade-meta">${g.trip_id ? `trip ${escapeHtml(String(g.trip_id))}` : (state.lang === 'en' ? 'Run' : 'Menet')}</div>
-          <div class="grade-summary">${escapeHtml(String(summary))}</div>
-          ${critique.length ? `
-            <div class="grade-detail-title">${escapeHtml(state.lang === 'en' ? 'Critique' : 'Kritika')}</div>
-            <ul class="grade-detail-list">${critique.map(x => `<li>${escapeHtml(String(x))}</li>`).join('')}</ul>
-          ` : ''}
-          ${actions.length ? `
-            <div class="grade-detail-title">${escapeHtml(state.lang === 'en' ? 'Action items' : 'Teendők')}</div>
-            <ul class="grade-detail-list">${actions.map(x => `<li>${escapeHtml(String(x))}</li>`).join('')}</ul>
-          ` : ''}
-        </div>
-      `;
-    }).join('');
-  }
-
-  function renderAll() {
-    renderConnection();
-    renderTelemetryBar();
-    renderReminders();
-    renderDelayPrompt();
-    renderDispatch();
-    renderLog();
-    renderTelemetryJson();
   }
 
   // -------------------------
@@ -731,7 +575,6 @@
     state.snapshot.event_log = state.snapshot.event_log || [];
     state.snapshot.event_log.push({ ts: (state.snapshot.ts || 0), game_time: gameTimeLabel(), type: 'notice', payload: { message } });
     if (state.snapshot.event_log.length > 200) state.snapshot.event_log = state.snapshot.event_log.slice(-200);
-    renderLog();
   }
 
   // -------------------------
@@ -849,28 +692,43 @@
     }
   }
 
+  function syncCustomStopButton() {
+    const btn = $('btnSaveCustomStop');
+    const input = $('customStopInput');
+    if (!btn || !input) return;
+    const hasValue = !!input.value.trim();
+    btn.disabled = state.pending.customStop || !hasValue;
+  }
+
   async function submitCustomStop() {
     if (state.pending.customStop) return;
-    const val = $('customStopInput').value.trim();
+    const input = $('customStopInput');
+    const val = input.value.trim();
+    input.value = val;
+    syncCustomStopButton();
     if (!val) {
-      $('customStopInput').focus();
+      input.focus();
       return;
     }
     state.pending.customStop = true;
-    $('btnSaveCustomStop').disabled = true;
+    syncCustomStopButton();
     try {
       await api('/api/delay/custom-stop', {
         method: 'POST',
         body: JSON.stringify({ target_stop: val }),
       });
       addLocalNotice(`${t('msg_stop_saved', 'Megálló rögzítve.')}: ${val}`);
-      $('customStopInput').value = '';
+      input.value = '';
       await loadState().catch(() => {});
     } catch (e) {
-      alert(`${t('msg_error', 'Hiba történt.')}\n${e.message}`);
+      const detail = (e && e.detail) ? (typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail)) : (e?.message || String(e));
+      const status = e?.status ? `HTTP ${e.status}` : '';
+      const msg = status ? `${status}: ${detail}` : detail;
+      addLocalNotice(`${t('msg_error', 'Hiba történt.')}: ${msg}`);
+      alert(`${t('msg_error', 'Hiba történt.')}\n${msg}`);
     } finally {
       state.pending.customStop = false;
-      $('btnSaveCustomStop').disabled = false;
+      syncCustomStopButton();
     }
   }
 
@@ -1027,6 +885,7 @@
 
     // Custom stop
     $('btnSaveCustomStop').addEventListener('click', submitCustomStop);
+    $('customStopInput').addEventListener('input', syncCustomStopButton);
     $('customStopInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1063,11 +922,6 @@
 
     // Settings
     $('settingsForm').addEventListener('submit', saveSettings);
-
-    // Log refresh (just re-render from current snapshot)
-    $('btnClearLogView').addEventListener('click', () => {
-      loadState().catch(() => {});
-    });
 
     // Remove flash class after animation ends so it can retrigger
     $('delayPromptBox').addEventListener('animationend', () => {

@@ -296,10 +296,20 @@ async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
 async def post_delay_custom_stop(req: CustomStopRequest) -> Dict[str, Any]:
     eng = _engine()
     async with eng.lock:
-        if not eng.pending_delay_decision:
+        # 409 only for truly invalid states (e.g. no active trip). Allow local stop selection during
+        # an active delay/dispatch flow even if require_user_stop_choice was not explicitly set.
+        if not eng.trip_active:
+            raise HTTPException(status_code=409, detail="no_active_trip")
+        has_delay_dispatch_flow = bool(eng.pending_delay_decision) or (
+            isinstance(eng.active_warning, dict) and eng.active_warning.get("kind") == "delay_decision"
+        )
+        if not has_delay_dispatch_flow:
             raise HTTPException(status_code=409, detail="no_pending_delay_decision")
-        # allow setting even if awaiting_custom_stop was false; it's a local correction (no AI call)
-        result = eng.set_custom_stop(req.target_stop)
+        try:
+            result = eng.set_custom_stop(req.target_stop)
+        except ValueError as e:
+            # Empty/invalid stop is a bad request, not a state conflict.
+            raise HTTPException(status_code=400, detail=str(e))
     _log("delay_custom_stop", result)
     await eng.broadcast_snapshot()
     return {"ok": True, **result}

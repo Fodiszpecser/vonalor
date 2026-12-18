@@ -9,6 +9,11 @@
   const btnRefresh = $('btnRefresh');
   const btnAuto = $('btnAuto');
   const btnClear = $('btnClear');
+  const telStatus = $('telStatus');
+  const telKeys = $('telKeys');
+  const telDelayRaw = $('telDelayRaw');
+  const telProbe = $('telProbe');
+  const telNormalized = $('telNormalized');
 
   let auto = false;
   let timer = null;
@@ -117,6 +122,36 @@
     }).join('');
   }
 
+  function renderTelemetry(snap) {
+    const dbg = snap?.telemetry_debug || {};
+    const tel = snap?.telemetry || {};
+    telKeys.textContent = pretty(dbg.raw_udp_keys ?? []);
+    telDelayRaw.textContent = pretty(dbg.delay_related_raw ?? {});
+    telProbe.textContent = pretty(dbg.plugin_debug_probe ?? null);
+    telNormalized.textContent = pretty({
+      delay_sec: dbg.normalized_delay_sec ?? tel.delay_sec ?? null,
+      delay_display: snap?.telemetry_meta?.delay_display ?? '—',
+      scheduled_runtime_sec: dbg.normalized_scheduled_runtime_sec ?? tel.scheduled_runtime_sec ?? null,
+      tour_completion_pct: dbg.normalized_tour_completion_pct ?? tel.tour_completion_pct ?? null,
+      next_stops: dbg.normalized_next_stops ?? snap?.telemetry_meta?.next_stops ?? [],
+      in_game_time: dbg.normalized_in_game_time ?? tel.in_game_time ?? null,
+    });
+  }
+
+  async function loadTelemetry() {
+    if (!telStatus) return;
+    telStatus.textContent = 'Betöltés / Loading...';
+    try {
+      const res = await fetch('/api/state', { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderTelemetry(data.state || {});
+      telStatus.textContent = `Frissítve / Updated: ${new Date().toLocaleTimeString('hu-HU', { hour12: false })}`;
+    } catch (e) {
+      telStatus.textContent = `Hiba / Error: ${e.message}`;
+    }
+  }
+
   async function load() {
     const limit = Number(limitSel.value || 20);
     statusEl.textContent = 'Betöltés / Loading...';
@@ -129,6 +164,7 @@
     } catch (e) {
       statusEl.textContent = `Hiba / Error: ${e.message}`;
     }
+    await loadTelemetry();
   }
 
   async function clearLog() {

@@ -4,15 +4,10 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-
 DelayReason = Literal["TRAFFIC", "SLOW_DRIVING"]
 IncidentType = Literal[
-    "BREAKDOWN",
-    "DOOR_FAILURE",
-    "ELECTRONICS_FAILURE",
-    "CRASH",
-    "ROUTE_CLOSED",
-    "CUSTOM",
+    "BREAKDOWN", "DOOR_FAILURE", "ELECTRONICS_FAILURE",
+    "CRASH", "ROUTE_CLOSED", "CUSTOM",
 ]
 
 
@@ -38,6 +33,10 @@ class ProfileResetRequest(BaseModel):
     confirm: bool = False
 
 
+class GradeRequest(BaseModel):
+    reason: str = "manual"
+
+
 class Thresholds(BaseModel):
     early_threshold_sec: float = -90
     hard_brake_mps2: float = -2.8
@@ -57,5 +56,12 @@ class ConfigUpdateRequest(BaseModel):
     thresholds: Optional[Thresholds] = None
 
 
-class GradeRequest(BaseModel):
-    reason: str = "manual"
+class GenericRequest(BaseModel):
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+    id: str = ""
+    action: str = ""
+
+
+def as_dict(model: BaseModel) -> Dict[str, Any]:
+    return model.model_dump(exclude_none=True)

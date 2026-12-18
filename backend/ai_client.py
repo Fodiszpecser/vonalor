@@ -8,19 +8,49 @@ from typing import Any, Dict, List
 import httpx
 
 
-def _strip_think_and_fences(text: str) -> str:
+def _extract_json_object(text: str) -> str:
+    """Extract the first JSON object by brace depth, ignoring parentheses and string contents."""
     if not text:
         return ""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = cleaned.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    # Strip optional markdown code fences.
     fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if fence_match:
         cleaned = fence_match.group(1).strip()
-    if not cleaned.startswith("{"):
-        obj_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if obj_match:
-            cleaned = obj_match.group(0)
-    return cleaned.strip()
+
+    start = cleaned.find("{")
+    if start == -1:
+        return cleaned.strip()
+
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(cleaned)):
+        ch = cleaned[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return cleaned[start:i + 1].strip()
+    # No balanced closing brace found; return from first '{' and let json.loads decide.
+    return cleaned[start:].strip()
+
+
+def _strip_think_and_fences(text: str) -> str:
+    # Backward-compatible name used by call sites; now uses brace-depth extraction only.
+    return _extract_json_object(text)
 
 
 def _is_key_configured(api_key: str) -> bool:
@@ -209,7 +239,7 @@ class AIClient:
                 "Biztonsági megállás: \"Központ: azonnal álljon meg biztonságos helyen, áramtalanítson, és szállítsa le az utasokat!\" "
                 "Természetes, nyelvtanilag helyes magyar közlekedési szaknyelvet használj. "
                 "Soha ne találj ki értelmetlen összetett szavakat és ne írj CSUPA NAGYBETŰS zagyvaságot. "
-                "A directive_title normál mondatkezdő/nagybetűs megfogalmazás legyen (pl. \"Vezetőajtó rögzítése — tovább\" vagy \"Utastéri klímahiba — kiállás\"). "
+                "A directive_title normál mondatkezdő/nagybetűs megfogalmazás legyen: 2-5 szavas, konkrét intézkedés az adott hibára/helyzetre (ne sablon, ne másolt példacím). "
                 "SI mértékegységben gondolkodj (m, m/s, s, °C). A bemeneti sebesség km/h-ban is érkezhet, pontosan értelmezd. "
                 "KIZÁRÓLAG érvényes JSON-t adj vissza. Nincs markdown, nincs extra szöveg."
             )
@@ -217,7 +247,7 @@ class AIClient:
         schema = (
             " JSON schema (all keys required): {"
             "\"status_tag\": string (one of FOLYTATJA|RÖVIDÍTÉS|KIÁLLÁS|VÉSZLEÁLLÁS or another clear short Hungarian ops tag),"
-            "\"directive_title\": string (short 2-5 word operational order YOU write),"
+            "\"directive_title\": string (2-5 szavas, konkrét intézkedés az adott helyzetre/hibára; ne használj példaszöveget, ne másolj sablont),"
             "\"cancels_route\": boolean,"
             "\"target_stop\": string|null,"
             "\"require_user_stop_choice\": boolean,"
@@ -390,10 +420,24 @@ class AIClient:
 
     def _normalize_ops_result(self, result: Dict[str, Any], *, mode: str) -> Dict[str, Any]:
         next_stops = _normalize_next_stops((result.get("_context_next_stops") or []))
-        status_tag = _normalize_status_tag(result.get("status_tag"), "FOLYTATJA")
-        directive_title = _as_text(result.get("directive_title"), 80)
-        if not directive_title:
-            directive_title = "Folytassa a menetet" if status_tag == "FOLYTATJA" else "Üzemi utasítás"
+        # Required keys for ops responses: missing/empty => fallback (handled by caller).
+        raw_status = result.get("status_tag")
+        raw_title = result.get("directive_title")
+        raw_message = result.get("dispatch_message")
+        status_tag_text = _as_text(raw_status, 40)
+        directive_title = _as_text(raw_title, 80)
+        dispatch_message = _as_text(raw_message, 1000)
+        if not status_tag_text or not directive_title or not dispatch_message:
+            missing = []
+            if not status_tag_text:
+                missing.append("status_tag")
+            if not directive_title:
+                missing.append("directive_title")
+            if not dispatch_message:
+                missing.append("dispatch_message")
+            raise ValueError("missing_required_keys:" + ",".join(missing))
+
+        status_tag = _normalize_status_tag(status_tag_text, "FOLYTATJA")
         cancels_route = _as_bool(result.get("cancels_route"), False)
         target_stop = result.get("target_stop")
         if isinstance(target_stop, str):
@@ -428,9 +472,6 @@ class AIClient:
         action_button_label = _as_text(result.get("action_button_label"), 48)
         if not action_button_label:
             action_button_label = "Végrehajtva" if not cancels_route else "Új járat"
-        dispatch_message = _as_text(result.get("dispatch_message"), 1000)
-        if not dispatch_message:
-            raise ValueError("missing_dispatch_message")
         dispatch_message = _sanitize_dispatch_message_hu(dispatch_message)
 
         # Back-compat fields for existing frontend/engine paths

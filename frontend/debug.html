@@ -75,6 +75,38 @@
 
       <div style="height:12px"></div>
 
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Telemetria / UDP diagnosztika</h2>
+          <div class="panel-meta" id="telStatus">—</div>
+        </div>
+        <div class="debug-grid">
+          <div class="debug-block">
+            <h3>Nyers UDP kulcsok</h3>
+            <pre class="debug-pre" id="telKeys">—</pre>
+          </div>
+          <div class="debug-block">
+            <h3>Telemetria nyers értékek</h3>
+            <pre class="debug-pre" id="telDelayRaw">—</pre>
+          </div>
+          <div class="debug-block">
+            <h3>Plugin debug_probe (OMSI kulcsok)</h3>
+            <pre class="debug-pre" id="telProbe">—</pre>
+          </div>
+          <div class="debug-block">
+            <h3>Normalizált értékek</h3>
+            <pre class="debug-pre" id="telNormalized">—</pre>
+          </div>
+        </div>
+        <div class="debug-note">
+          Csak olvasható. A pontos OMSI menetrend/késés kulcsok a plugin debug_probe mezőben, a bejövő UDP kulcsok a felső két blokkban láthatók.
+          <br>
+          Read-only. Exact OMSI timetable/delay keys appear in plugin_debug_probe; raw incoming UDP keys/values appear in the top two blocks.
+        </div>
+      </div>
+
+      <div style="height:12px"></div>
+
       <div id="events"></div>
     </main>
   </div>
