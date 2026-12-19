@@ -27,6 +27,7 @@
       settings: false,
       profileReset: false,
       reminderDismiss: false,
+      acknowledge: false,
     },
   };
 
@@ -44,7 +45,6 @@
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   }
-
 
 
   function parseDelaySec(value) {
@@ -256,7 +256,7 @@
     if (typeof timeValue === 'string' && timeValue.trim()) {
       const s = timeValue.trim();
       // Accept HH:MM or HH:MM:SS
-      const m = s.match(/^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$/);
+      const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
       if (m) {
         const hh = String(Math.max(0, Math.min(23, Number(m[1])))).padStart(2, '0');
         const mm = String(Math.max(0, Math.min(59, Number(m[2])))).padStart(2, '0');
@@ -308,6 +308,7 @@
     setText('lastPacketMeta', gt !== '--:--' ? (state.lang === 'en' ? `Game time ${gt}` : `Játékidő ${gt}`) : '—');
     setText('telemetryMeta', gt !== '--:--' ? (state.lang === 'en' ? `Game time ${gt}` : `Játékidő ${gt}`) : '—');
   }
+
   function renderTelemetryBar() {
     const tel = state.snapshot?.telemetry || {};
     const meta = state.snapshot?.telemetry_meta || {};
@@ -512,13 +513,7 @@
           complianceEl.style.display = 'none';
         }
       }
-
-    // action label / message
-    const actionLabel = warning?.action_button_label || showDecision?.action_button_label || (state.lang === 'en' ? 'Acknowledge' : 'Végrehajtva');
-    setText('valActionLabel', actionLabel);
-
-    const msg = warning?.message || showDecision?.dispatch_message || showDecision?.message || '—';
-    setText('valDispatchMessage', msg);
+    }
 
     // Warning action row (resolve button) shown when there is an active warning requiring resolution.
     // If a custom stop is required, wait until the driver saves it before allowing resolve/grading.
@@ -773,32 +768,28 @@
       $('logbookBusType').value = entry.bus_type || '';
       $('logbookStartTime').value = entry.start_time || '';
       $('logbookEndTime').value = entry.end_time || '';
-      $('logbookDuration').value = entry.duration_minutes || '';
-      $('logbookDistance').value = entry.distance_km || '';
-      $('logbookDelay').value = entry.delay_sec || '';
-      $('logbookIncidents').value = entry.incidents_count || 0;
-      $('logbookGrade').value = entry.grade_score || '';
+      $('logbookDuration').value = entry.duration_minutes != null ? entry.duration_minutes : '';
+      $('logbookDistance').value = entry.distance_km != null ? entry.distance_km : '';
+      $('logbookDelay').value = entry.delay_sec != null ? entry.delay_sec : '';
+      $('logbookIncidents').value = entry.incidents_count != null ? entry.incidents_count : '';
+      $('logbookGrade').value = entry.grade_score != null ? entry.grade_score : '';
       $('logbookNotes').value = entry.notes || '';
     } else {
-      title.textContent = state.lang === 'en' ? 'New log entry' : 'Új naplóbejegyzés';
+      title.textContent = t('logbook_new_title', 'Új naplóbejegyzés');
       // Pre-fill from current telemetry if available
       const tel = state.snapshot?.telemetry || {};
       if (tel.route) $('logbookRoute').value = tel.route;
       if (tel.bus_type) $('logbookBusType').value = tel.bus_type;
-      const now = new Date();
-      now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
-      $('logbookEndTime').value = now.toISOString().slice(0, 16);
-      const start = new Date(now.getTime() - 3600000);
-      $('logbookStartTime').value = start.toISOString().slice(0, 16);
-      $('logbookDuration').value = '60';
     }
     modal.classList.remove('hidden');
-    bringToFront(modal);
+    modal.setAttribute('aria-hidden', 'false');
+    $('logbookRoute').focus();
   }
 
   function closeLogbookModal() {
     const modal = $('logbookModal');
     modal.classList.add('hidden');
+    modal.setAttribute('aria-hidden', 'true');
   }
 
   async function saveLogbookEntry(ev) {
@@ -839,11 +830,20 @@
         addLocalNotice(state.lang === 'en' ? 'Log entry saved' : 'Bejegyzés elmentve');
       } else {
         const err = await res.json().catch(() => ({ detail: 'Unknown error' }));
-        throw new Error(err.detail || 'Failed to save');
+        addLocalNotice(`${t('msg_error', 'Hiba történt.')}: ${err.detail}`);
       }
     } catch (e) {
-      alert(`${state.lang === 'en' ? 'Error' : 'Hiba'}: ${e.message}`);
+      addLocalNotice(`${t('msg_error', 'Hiba történt.')}: ${e.message}`);
     }
+  }
+
+  function formatDelay(sec) {
+    if (sec === null || sec === undefined) return '—';
+    const sign = sec >= 0 ? '+' : '-';
+    const abs = Math.abs(Math.round(sec));
+    const m = Math.floor(abs / 60);
+    const s = abs % 60;
+    return `${sign}${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
   function populateSettingsForm() {
@@ -1116,32 +1116,37 @@
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
     });
     // refresh data on some tabs
-    if (tabName === 'profile') loadProfile().catch(() => {});
-    if (tabName === 'settings') { /* keep form */ }
-    if (tabName === 'logbook') loadLogbook().catch(() => {});
+    if (tabName === 'profile') {
+      loadProfile().catch(() => {});
+    } else if (tabName === 'logbook') {
+      loadLogbook().catch(() => {});
+    } else if (tabName === 'settings') {
+      // keep form
+    } else if (tabName === 'telemetry') {
+      // nothing special
+    }
   }
-
 
   // -------------------------
   // Bring-to-front (OBU panels/popups)
   // -------------------------
   function bringToFront(el) {
     if (!el) return;
-    state.topZIndex += 1;
-    el.style.zIndex = String(state.topZIndex);
-    el.classList.add('is-front');
+    state.topZIndex++;
+    el.style.zIndex = state.topZIndex;
     // remove marker from others (visual only)
-    qsa('.focus-panel.is-front').forEach((node) => { if (node !== el) node.classList.remove('is-front'); });
+    qsa('.focus-panel').forEach(p => p.classList.remove('focus-top'));
+    el.classList.add('focus-top');
   }
 
   function initFocusPanels() {
-    qsa('.focus-panel').forEach((el) => {
+    qsa('.focus-panel').forEach(el => {
       el.addEventListener('mousedown', () => bringToFront(el));
-      el.addEventListener('touchstart', () => bringToFront(el), { passive: true });
       el.addEventListener('focusin', () => bringToFront(el));
       el.addEventListener('click', () => bringToFront(el));
     });
   }
+
   function bindEvents() {
     // Tabs
     qsa('.tab-btn').forEach(btn => {
@@ -1246,4 +1251,5 @@
   } else {
     init();
   }
+  window.__VONALOR_IIFE_RAN = true;
 })();
