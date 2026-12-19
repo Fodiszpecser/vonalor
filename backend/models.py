@@ -16,13 +16,14 @@ class DelayReasonRequest(BaseModel):
 
 
 class CustomStopRequest(BaseModel):
-    target_stop: str = Field(min_length=1, max_length=120)
+    target_stop: str = Field(max_length=120)
 
 
 class IncidentRequest(BaseModel):
     incident_type: IncidentType
     custom_incident: str = ""
     note: str = ""
+    force: bool = False  # Bypass incident cooldown
 
 
 class WarningResolveRequest(BaseModel):

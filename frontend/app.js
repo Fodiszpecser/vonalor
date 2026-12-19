@@ -12,9 +12,16 @@
     profile: null,
     grades: [],
     incidents: [],
+    shifts: [],
     ws: null,
     wsConnected: false,
     reconnectTimer: null,
+    wsRetryCount: 0,
+    wsMaxRetries: 10,
+    wsBaseRetryDelay: 1000,
+    wsMaxRetryDelay: 30000,
+    wsLastPong: 0,
+    wsPingInterval: null,
     lastFlashAt: 0,
     topZIndex: 20,
     dismissedReminderIds: new Set(),
@@ -205,6 +212,11 @@
     setText('lblRecurring', t('profile_recurring', 'Visszatérő hibák'));
     setText('lblStrengths', state.lang === 'en' ? 'Strengths' : 'Erősségek');
     setText('lblDriverNote', state.lang === 'en' ? 'Inspector note' : 'Ellenőri megjegyzés');
+    setText('lblComfortScore', t('label_comfort_score', 'Utaskényelem (jelenlegi)'));
+    setText('lblMaxOverspeed', t('label_max_overspeed', 'Max túllépés'));
+    setText('lblOverspeedDur', t('label_overspeed_dur', 'Túllépés időtartam'));
+    setText('lblConnStatus', t('label_conn_status', 'Kapcsolat'));
+    setText('lblDroppedGaps', t('label_dropped_gaps', 'Csomagvesztés'));
     setText('hdrGrades', t('profile_history', 'Korábbi értékelések'));
     setText('gradesEmpty', t('profile_no_grades', 'Még nincs értékelés.'));
 
@@ -295,12 +307,71 @@
 
     const connText = $('connText');
     const connDotWrap = $('valConn');
-    const connLabel = !state.wsConnected
-      ? (state.lang === 'en' ? 'OFFLINE' : 'OFFLINE')
-      : (udpOk ? (state.lang === 'en' ? 'ONLINE' : 'ONLINE') : (state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL'));
+    
+    // Determine connection state - prefer server-provided status, fallback to client calculation
+    let connLabel = '';
+    let connClass = 'obu-status ';
+    const serverStatus = snap?.connection?.status;
+    
+    if (!state.wsConnected) {
+      connLabel = t('status_offline', 'OFFLINE');
+      connClass += 'offline';
+    } else if (serverStatus) {
+      // Use server-provided connection status
+      if (serverStatus === 'ONLINE') {
+        connLabel = t('status_online', 'ONLINE');
+        connClass += 'online';
+      } else if (serverStatus === 'LAG') {
+        connLabel = t('status_lag', 'LAG');
+        connClass += 'warn';
+      } else {
+        connLabel = t('status_offline', 'OFFLINE');
+        connClass += 'offline';
+      }
+    } else if (!udpOk) {
+      connLabel = state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL';
+      connClass += 'offline';
+    } else if (!state.snapshot?.trip?.sim_paused && (Date.now() / 1000 - (state.snapshot?.connection?.last_packet_at || 0)) >= 3) {
+      connLabel = t('status_lag', 'LAG');
+      connClass += 'warn';
+    } else {
+      connLabel = t('status_online', 'ONLINE');
+      connClass += 'online';
+    }
     if (connText) connText.textContent = connLabel;
     if (connDotWrap) {
-      connDotWrap.className = 'obu-status ' + (!state.wsConnected ? 'offline' : (udpOk ? 'online' : 'warn'));
+      connDotWrap.className = connClass;
+    }
+
+    // Sim paused indicator
+    const simPaused = state.snapshot?.trip?.sim_paused;
+    if (simPaused) {
+      connLabel += ' | ' + t('sim_paused_label', state.lang === 'en' ? 'SIM PAUSED' : 'SZIM PAUSE');
+      connClass += ' paused';
+    }
+
+    // Terminus ready indicator
+    const terminusReady = state.snapshot?.trip?.terminus_ready;
+    if (terminusReady) {
+      connLabel += ' | ' + t('terminus_ready_label', state.lang === 'en' ? 'TERMINUS READY' : 'VÉGSŐ KÉSZ');
+      connClass += ' terminus-ready';
+    }
+
+    if (connText) connText.textContent = connLabel;
+    if (connDotWrap) {
+      connDotWrap.className = connClass;
+    }
+
+    // Dropped/stale gaps indicator
+    const droppedGaps = snap?.connection?.dropped_or_stale_gaps;
+    if (droppedGaps && droppedGaps > 0) {
+      connLabel += ' | ⚠ ' + droppedGaps + ' gap' + (droppedGaps > 1 ? 's' : '');
+      if (!connClass.includes('gap-warn')) connClass += ' gap-warn';
+    }
+
+    if (connText) connText.textContent = connLabel;
+    if (connDotWrap) {
+      connDotWrap.className = connClass;
     }
 
     // No PC clock / no UDP wall-clock timestamp. Show in-game time only.
@@ -354,6 +425,27 @@
     setText('valCompletion', completion === null ? '—' : `${Math.round(completion)}%`);
     setText('valStop', stop);
     setText('valNextStops', nextStops.length ? nextStops.join(' → ') : '—');
+
+    // Turnaround impact indicator
+    const turnaroundEl = $('valTurnaround');
+    const trip = state.snapshot?.trip || {};
+    const layoverSec = trip.layover_sec ?? 600;
+    const netReturnDelaySec = trip.net_return_delay_sec;
+    if (turnaroundEl) {
+      if (netReturnDelaySec !== undefined && netReturnDelaySec !== null) {
+        if (netReturnDelaySec <= 0) {
+          turnaroundEl.textContent = t('turnaround_within', 'Belefér a tartózkodásba');
+          turnaroundEl.className = 'obu-value mono turnaround-ok';
+        } else {
+          const sign = netReturnDelaySec >= 0 ? '+' : '';
+          turnaroundEl.textContent = `${sign}${delayDisplay(netReturnDelaySec)} ${t('turnaround_delay', 'visszaindulási késés')}`;
+          turnaroundEl.className = 'obu-value mono turnaround-delay';
+        }
+      } else {
+        turnaroundEl.textContent = '—';
+        turnaroundEl.className = 'obu-value mono';
+      }
+    }
 
     // datalist for custom stop
     const dl = $('nextStopsDatalist');
@@ -544,12 +636,169 @@
     renderReminders();
     renderDelayPrompt();
     renderDispatch();
+    renderEventLog();
+  }
+
+  async function loadShifts() {
+    try {
+      const res = await api('/api/shifts?limit=20');
+      state.shifts = res.shifts || [];
+      renderShifts();
+    } catch (e) {
+      console.error('Failed to load shifts:', e);
+    }
+  }
+
+  function renderShifts() {
+    const list = $('shiftsList');
+    if (!list) return;
+    if (!state.shifts || !state.shifts.length) {
+      list.innerHTML = `<div class="muted" style="padding: 16px; text-align: center;">${t('shifts_empty', 'Még nincs befejezett műszak.')}</div>`;
+      return;
+    }
+    list.innerHTML = state.shifts.map(s => {
+      const ts = s.ended_at ? new Date(s.ended_at * 1000).toLocaleString('hu-HU') : '—';
+      const route = escapeHtml(s.route || '—');
+      const bus = escapeHtml(s.bus_type || '—');
+      const score = s.final_score != null ? `${s.final_score}/100` : '—';
+      const delay = s.max_delay_sec != null ? formatDelay(s.max_delay_sec) : '—';
+      const hardBrakes = s.hard_brake_count ?? 0;
+      const complianceMisses = s.dispatch_compliance_miss_count ?? 0;
+      const incidents = s.incident_count ?? 0;
+      return `
+        <div class="logbook-entry" data-id="${s.trip_id}">
+          <div class="logbook-entry-header">
+            <div>
+              <div class="logbook-entry-route">${route}</div>
+              <div class="logbook-entry-bus">${bus} • ${ts}</div>
+            </div>
+            <div class="logbook-entry-grade">${score}</div>
+          </div>
+          <div class="logbook-entry-meta">
+            <span>🕐 ${start} → ${end}</span>
+            <span>⏱ ${dur}</span>
+            <span>📏 ${dist}</span>
+            <span>⏰ ${delay}</span>
+            <span>⚠️ ${incidents}</span>
+          </div>
+          <div class="logbook-entry-footer">
+            <span>${score}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderEventLog() {
+    const list = $('eventsList');
+    const empty = $('eventsEmpty');
+    if (!list) return;
+    const events = state.snapshot?.event_log || [];
+    if (!events.length) {
+      list.innerHTML = '';
+      if (empty) empty.style.display = 'block';
+      return;
+    }
+    if (empty) empty.style.display = 'none';
+    list.innerHTML = events.slice().reverse().map((ev, idx) => {
+      const ts = ev.ts ? new Date(ev.ts * 1000).toLocaleString('hu-HU') : '—';
+      const type = ev.type || 'event';
+      const payload = ev.payload ? JSON.stringify(ev.payload, null, 2) : '{}';
+      return `
+        <div class="event-entry">
+          <div class="event-entry-header">
+            <span class="event-entry-type">${escapeHtml(type.toUpperCase())}</span>
+            <span class="event-entry-time">${ts}</span>
+          </div>
+          <div class="event-entry-payload">${escapeHtml(JSON.stringify(ev.payload, null, 2))}</div>
+        </div>`;
+    }).join('');
+  }
+
+  function showTerminusPrompt() {
+    if (!state.snapshot?.trip?.terminus_ready) return;
+    if (state.snapshot?.trip?.terminus_ready_dismissed) return;
+
+    // Set terminus_ready_dismissed to prevent showing again
+    if (state.snapshot?.trip) {
+      state.snapshot.trip.terminus_ready_dismissed = true;
+    }
+
+    const modal = $('terminusModal');
+    if (!modal) {
+      // Create modal dynamically
+      const modalHtml = `
+        <div class="modal hidden" id="terminusModal" tabindex="-1" role="dialog" aria-labelledby="terminusModalTitle" aria-modal="true">
+          <div class="modal-backdrop"></div>
+          <div class="modal-content terminus-modal-content">
+            <div class="modal-header">
+              <h3 id="terminusModalTitle">${t('terminus_ready_title', 'Járat befejezve')}</h3>
+              <button class="modal-close" id="terminusModalClose" aria-label="${t('close', 'Bezárás')}">×</button>
+            </div>
+            <div class="modal-body terminus-modal-body">
+              <div class="terminus-icon">✓</div>
+              <h4 id="terminusModalMessage">${t('terminus_ready_message', 'A járat befejeződött. Szeretnéd most értékelni, vagy később?')}</h4>
+              <p class="muted small-note">${t('terminus_ready_note', 'A késés és megfelelési adatok rögzítve lettek.')}</p>
+              <div class="button-row">
+                <button class="btn btn-primary" id="btnGradeNow">${t('grade_now', 'Értékelés most')}</button>
+                <button class="btn btn-secondary" id="btnDismissTerminus">${t('dismiss', 'Mégse')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+      const modalContainer = document.createElement('div');
+      modalContainer.innerHTML = modalHtml;
+      document.body.appendChild(modalContainer.firstElementChild);
+    }
+
+    const title = $('terminusModalTitle');
+    if (title) title.textContent = state.lang === 'en' ? 'Trip Completed' : 'Járat befejezve';
+    modal.classList.remove('hidden');
+    modal.setAttribute('aria-hidden', 'false');
+
+    // Bind events
+    const gradeBtn = $('btnGradeNow');
+    const dismissBtn = $('btnDismissTerminus');
+    const closeBtn = $('terminusModalClose');
+
+    const handleGrade = () => {
+      modal.classList.add('hidden');
+      modal.setAttribute('aria-hidden', 'true');
+      endShiftGrade();
+    };
+    const handleDismiss = () => {
+      modal.classList.add('hidden');
+      modal.setAttribute('aria-hidden', 'true');
+    };
+
+    gradeBtn.onclick = handleGrade;
+    dismissBtn.onclick = handleDismiss;
+    closeBtn.onclick = handleDismiss;
+    modal.querySelector('.modal-backdrop').onclick = handleDismiss;
+  }
+
+  function dismissTerminus() {
+    if (state.snapshot?.trip) {
+      state.snapshot.trip.terminus_ready_dismissed = true;
+    }
+    state.snapshot.trip.terminus_ready = false;
+    renderAll();
   }
 
   // -------------------------
   // WebSocket
   // -------------------------
   function connectWs() {
+    // Close existing connection if any
+    if (state.ws) {
+      state.ws.onopen = null;
+      state.ws.onclose = null;
+      state.ws.onerror = null;
+      state.ws.onmessage = null;
+      try { state.ws.close(); } catch {}
+    }
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws`;
     try {
@@ -561,12 +810,17 @@
 
     state.ws.onopen = () => {
       state.wsConnected = true;
+      state.wsRetryCount = 0;
+      state.wsLastPong = Date.now();
+      startHeartbeat();
       renderConnection();
+      hideConnBanner();
     };
 
     state.ws.onclose = () => {
       state.wsConnected = false;
       renderConnection();
+      stopHeartbeat();
       scheduleReconnect();
     };
 
@@ -576,18 +830,59 @@
     };
 
     state.ws.onmessage = (evt) => {
+      state.wsLastPong = Date.now();
       let msg = null;
       try { msg = JSON.parse(evt.data); } catch { return; }
       handleWsMessage(msg);
     };
   }
 
+  function startHeartbeat() {
+    stopHeartbeat();
+    state.wsPingInterval = setInterval(() => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: 'ping' }));
+        // Stale detection: no pong for 30s -> force reconnect
+        if (Date.now() - state.wsLastPong > 30000) {
+          state.ws.close();
+        }
+      }
+    }, 15000);
+  }
+
+  function stopHeartbeat() {
+    if (state.wsPingInterval) {
+      clearInterval(state.wsPingInterval);
+      state.wsPingInterval = null;
+    }
+  }
+
   function scheduleReconnect() {
     if (state.reconnectTimer) return;
+    if (state.wsRetryCount >= state.wsMaxRetries) {
+      showConnBanner(t('conn_max_retries', 'Maximális újrapróbálkozás elért. Kattintson a újrapróbálkozás gombra.'));
+      return;
+    }
+    const delay = Math.min(state.wsBaseRetryDelay * Math.pow(1.5, state.wsRetryCount), state.wsMaxRetryDelay) + Math.random() * 500;
+    state.wsRetryCount++;
     state.reconnectTimer = setTimeout(() => {
       state.reconnectTimer = null;
       connectWs();
-    }, 2000);
+    }, delay);
+  }
+
+  function showConnBanner(msg) {
+    const banner = $('connBanner');
+    const text = $('connBannerText');
+    if (banner && text) {
+      text.textContent = msg;
+      banner.classList.remove('hidden');
+    }
+  }
+
+  function hideConnBanner() {
+    const banner = $('connBanner');
+    if (banner) banner.classList.add('hidden');
   }
 
   function handleWsMessage(msg) {
@@ -642,6 +937,19 @@
       return;
     }
 
+    // Handle pong for heartbeat
+    if (msg.type === 'pong') {
+      state.wsLastPong = Date.now();
+      return;
+    }
+
+    // Terminus ready notification
+    if (msg.type === 'terminus_ready') {
+      // Trigger terminus ready UI
+      showTerminusPrompt();
+      return;
+    }
+
     // Generic event wrapper: may contain snapshot updates later; ignore unknowns safely
     if (msg.type === 'pong') return;
   }
@@ -693,6 +1001,106 @@
     state.grades = res.grades || [];
     state.incidents = res.incidents || [];
     renderProfile();
+  }
+
+  function renderProfile() {
+    const p = state.profile || {};
+    // Overall rating
+    const overall = p.overall_rating || '—';
+    setText('profileOverall', overall);
+    // Total runs
+    const runs = p.total_runs || 0;
+    setText('profileRuns', String(runs));
+    // Average score
+    const avg = p.average_score != null ? String(p.average_score) : '—';
+    setText('profileAvg', avg);
+    // Last update
+    const updated = p.last_updated ? new Date(p.last_updated * 1000).toLocaleString('hu-HU') : '—';
+    setText('profileUpdated', updated);
+    // Recurring issues
+    const recurringList = $('profileRecurring');
+    const recurring = (p.recurring_issues || []).slice(0, 5);
+    if (recurringList) {
+      if (recurring.length) {
+        recurringList.innerHTML = recurring.map(r => `<li>${escapeHtml(r)}</li>`).join('');
+      } else {
+        recurringList.innerHTML = '<li class="empty">—</li>';
+      }
+    }
+    // Strengths
+    const strengthsList = $('profileStrengths');
+    const strengths = (p.strengths || []).slice(0, 5);
+    if (strengthsList) {
+      if (strengths.length) {
+        strengthsList.innerHTML = strengths.map(s => `<li>${escapeHtml(s)}</li>`).join('');
+      } else {
+        strengthsList.innerHTML = '<li class="empty">—</li>';
+      }
+    }
+    // Inspector note
+    const note = p.notes || '—';
+    setText('profileNote', note);
+    // Comfort score from current trip (if available)
+    const tripComfort = state.snapshot?.trip?.comfort_score;
+    const comfortEl = $('profileComfortScore');
+    if (comfortEl) {
+      comfortEl.textContent = tripComfort != null ? `${tripComfort}/100` : '—';
+    }
+    // Max overspeed from current trip
+    const tripMaxOverspeed = state.snapshot?.trip?.max_overspeed_kmh;
+    const overspeedEl = $('profileMaxOverspeed');
+    if (overspeedEl) {
+      overspeedEl.textContent = tripMaxOverspeed != null ? `${tripMaxOverspeed} km/h` : '—';
+    }
+    // Overspeed duration from current trip
+    const tripOverspeedDur = state.snapshot?.trip?.overspeed_duration_sec;
+    const overspeedDurEl = $('profileOverspeedDur');
+    if (overspeedDurEl) {
+      overspeedDurEl.textContent = tripOverspeedDur != null ? `${tripOverspeedDur.toFixed(1)} s` : '—';
+    }
+    // Connection status
+    const connStatus = state.snapshot?.connection?.status || '—';
+    const connStatusEl = $('profileConnStatus');
+    if (connStatusEl) {
+      connStatusEl.textContent = connStatus;
+      connStatusEl.className = 'summary-value mono conn-status-' + connStatus.toLowerCase();
+    }
+    // Dropped/stale gaps
+    const droppedGaps = state.snapshot?.connection?.dropped_or_stale_gaps;
+    const gapsEl = $('profileDroppedGaps');
+    if (gapsEl) {
+      gapsEl.textContent = droppedGaps != null ? String(droppedGaps) : '0';
+    }
+
+    // Render grades
+    renderGrades();
+  }
+
+  function renderGrades() {
+    const list = $('gradesList');
+    const empty = $('gradesEmpty');
+    if (!list) return;
+    if (!state.grades || !state.grades.length) {
+      list.innerHTML = '';
+      if (empty) empty.style.display = 'block';
+      return;
+    }
+    if (empty) empty.style.display = 'none';
+    list.innerHTML = state.grades.map(g => {
+      const ts = g.ts ? new Date(g.ts * 1000).toLocaleString('hu-HU') : '—';
+      const score = g.score != null ? `${g.score}/100` : '—';
+      const rating = g.rating || '—';
+      const summary = g.summary ? escapeHtml(g.summary) : '';
+      return `
+        <div class="grade-card">
+          <div class="grade-head">
+            <span class="grade-score">${score}</span>
+            <span class="grade-rating">${escapeHtml(rating)}</span>
+          </div>
+          <div class="grade-meta">${ts} ${g.trip_id ? `· Trip ${g.trip_id}` : ''}</div>
+          ${summary ? `<div class="grade-summary">${summary}</div>` : ''}
+        </div>`;
+    }).join('');
   }
 
   // -------------------------
@@ -996,7 +1404,18 @@
       await loadState().catch(() => {});
       await loadProfile().catch(() => {});
     } catch (e) {
-      alert(`${t('msg_error', 'Hiba történt.')}\n${e.message}`);
+      // Handle 429 cooldown response
+      if (e.status === 429 && e.data && e.data.cooldown) {
+        const retryAfter = e.data.retry_after_sec || 15;
+        const msg = state.lang === 'en'
+          ? `Incident cooldown active. Try again in ${retryAfter.toFixed(1)}s or use force.`
+          : `Incidens cooldown aktív. Próbáld újra ${retryAfter.toFixed(1)}s múlva, vagy használd a force opciót.`;
+        addLocalNotice(msg);
+        // Show countdown toast
+        showCooldownToast(retryAfter);
+      } else {
+        alert(`${t('msg_error', 'Hiba történt.')}\n${e.message}`);
+      }
     } finally {
       state.pending.incident = false;
       setIncidentButtonsDisabled(false);
@@ -1006,6 +1425,32 @@
   function setIncidentButtonsDisabled(disabled) {
     qsa('.incident-btn').forEach(btn => { btn.disabled = disabled; });
     $('btnSendCustomIncident').disabled = disabled;
+  }
+
+  function showCooldownToast(seconds) {
+    const toast = document.createElement('div');
+    toast.className = 'cooldown-toast';
+    toast.textContent = state.lang === 'en'
+      ? `Cooldown: ${seconds.toFixed(1)}s remaining`
+      : `Cooldown: ${seconds.toFixed(1)}s hátra`;
+    document.body.appendChild(toast);
+    let remaining = seconds;
+    const interval = setInterval(() => {
+      remaining -= 0.1;
+      if (remaining <= 0) {
+        clearInterval(interval);
+        toast.remove();
+      } else {
+        toast.textContent = state.lang === 'en'
+          ? `Cooldown: ${remaining.toFixed(1)}s remaining`
+          : `Cooldown: ${remaining.toFixed(1)}s hátra`;
+      }
+    }, 100);
+    // Auto-remove after timeout
+    setTimeout(() => {
+      clearInterval(interval);
+      if (toast.parentNode) toast.remove();
+    }, seconds * 1000 + 500);
   }
 
   async function resolveWarning() {
@@ -1118,8 +1563,11 @@
     // refresh data on some tabs
     if (tabName === 'profile') {
       loadProfile().catch(() => {});
+      loadShifts().catch(() => {});
     } else if (tabName === 'logbook') {
       loadLogbook().catch(() => {});
+    } else if (tabName === 'events') {
+      renderEventLog();
     } else if (tabName === 'settings') {
       // keep form
     } else if (tabName === 'telemetry') {
@@ -1207,6 +1655,16 @@
     // Close modal on backdrop click
     $('logbookModal').addEventListener('click', (e) => {
       if (e.target === $('logbookModal')) closeLogbookModal();
+    });
+
+    // Events
+    $('btnRefreshEvents').addEventListener('click', () => renderEventLog());
+    $('btnClearEvents').addEventListener('click', () => {
+      // Clear event log by sending a command to backend or just clear UI
+      if (state.snapshot && state.snapshot.event_log) {
+        state.snapshot.event_log = [];
+        renderEventLog();
+      }
     });
 
     // Remove flash class after animation ends so it can retrigger

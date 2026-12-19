@@ -31,6 +31,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "host": "0.0.0.0",
     "port": 8080,
     "udp_port": 9876,
+    "layover_sec": 600,
     "thresholds": deepcopy(DEFAULT_THRESHOLDS),
 }
 
@@ -46,6 +47,7 @@ def _env_defaults() -> Dict[str, Any]:
         "host": os.getenv("HOST", "0.0.0.0"),
         "port": int(os.getenv("PORT", "8080")),
         "udp_port": int(os.getenv("UDP_PORT", "9876")),
+        "layover_sec": int(os.getenv("LAYOVER_SEC", str(DEFAULT_CONFIG.get("layover_sec", 600)))),
     }
 
 

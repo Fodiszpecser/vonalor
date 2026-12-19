@@ -2,22 +2,37 @@ from __future__ import annotations
 
 import json
 import re
+import logging
 import time
 from typing import Any, Dict, List
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 
 def _extract_json_object(text: str) -> str:
     """Extract the first JSON object by brace depth, ignoring parentheses and string contents.
-    More robust: tries multiple strategies if the primary extraction fails."""
+    More robust: tries multiple strategies if the primary extraction fails.
+    Handles: concatenated JSON objects, thinking tokens inside JSON, markdown fences."""
     if not text:
         return ""
-    cleaned = re.sub(r"\(think.*?\)", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
-    # Strip optional markdown code fences.
-    fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+
+    # Strategy 0: Try to extract JSON from markdown code fences first
+    fence_match = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if fence_match:
         cleaned = fence_match.group(1).strip()
+    else:
+        cleaned = text
+
+    # Remove thinking tokens like (think...) or <reasoning>...</reasoning>
+    # Note: (think...) pattern matches (think...) or (thinking) etc.
+    cleaned = re.sub(r"\(think.*?\)", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    # Remove reasoning tags
+    cleaned = re.sub(r"<reasoning>.*?</reasoning>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    # Remove any remaining markdown code fences (if not already extracted)
+    cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = cleaned.strip()
 
     # Strategy 1: Find first '{' and track brace depth (handles nested objects)
     start = cleaned.find("{")
@@ -32,32 +47,71 @@ def _extract_json_object(text: str) -> str:
                     esc = False
                 elif ch == "\\":
                     esc = True
-                elif ch == '"':
+                elif ch == '\"':
                     in_str = False
                 continue
             else:
-                if ch == '"':
+                if ch == '\"':
                     in_str = True
                 elif ch == "{":
                     depth += 1
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        return cleaned[start:i + 1].strip()
+                        candidate = cleaned[start:i + 1].strip()
+                        # Validate it parses
+                        try:
+                            json.loads(candidate)
+                            return candidate
+                        except json.JSONDecodeError:
+                            pass
 
-    # Strategy 2: Fallback - find last '}' and extract from first '{' to last '}'
+    # Strategy 2: Find all complete JSON objects and return the first valid one
+    # This handles concatenated JSON objects like {"a":1}{"b":2}
+    if start != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        obj_start = start
+        for i in range(start, len(cleaned)):
+            ch = cleaned[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '\"':
+                    in_str = False
+                continue
+            else:
+                if ch == '\"':
+                    in_str = True
+                elif ch == "{":
+                    if depth == 0:
+                        obj_start = i
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        candidate = cleaned[obj_start:i + 1].strip()
+                        try:
+                            json.loads(candidate)
+                            return candidate
+                        except json.JSONDecodeError:
+                            pass
+
+    # Strategy 3: Fallback - find last '}' and extract from first '{' to last '}'
     # This handles cases where there's trailing text after the JSON
     last_brace = cleaned.rfind("}")
     if start != -1 and last_brace != -1 and last_brace > start:
         candidate = cleaned[start:last_brace + 1]
-        # Validate it parses
         try:
             json.loads(candidate)
             return candidate.strip()
         except json.JSONDecodeError:
             pass
 
-    # Strategy 3: Progressive truncation from the end
+    # Strategy 4: Progressive truncation from the end
     if start != -1:
         for end in range(len(cleaned) - 1, start, -1):
             if cleaned[end] == "}":
@@ -326,25 +380,46 @@ class AIClient:
         )
 
         if mode == "delay":
-            return base + " Task: autonomous delay decision (50%+ schedule delay trigger)." + schema + autonomy
+            return base + (
+                " Task: autonomous delay decision (50%+ schedule delay trigger). "
+                "LAYOVER CONTEXT: The payload includes 'layover_sec' (configured turnaround/layover time at terminus, default 600s) "
+                "and 'net_return_delay_sec' (delay_sec - layover_sec). "
+                "If net_return_delay_sec <= 0, the inbound delay is fully absorbed by layover and outbound departure is NOT at risk. "
+                "If net_return_delay_sec > 0, the outbound departure WILL be delayed by that amount. "
+                "Use this to distinguish 'late inbound but covered by layover' vs 'outbound departure broken'. "
+                "Only recommend short-turn/cancel when net_return_delay_sec > 0 AND unrecoverable. "
+            ) + schema + autonomy
         if mode == "incident":
-            return base + " Task: autonomous incident/breakdown triage and directive. Use ONLY the newly submitted incident object, current telemetry, and numeric trip metrics in the payload; ignore any assumption about previous incidents. " + schema + autonomy
+            return base + (
+                " Task: autonomous incident/breakdown triage and directive. Use ONLY the newly submitted incident object, current telemetry, and numeric trip metrics in the payload; ignore any assumption about previous incidents. "
+                "CONDITIONS CONTEXT: The payload includes 'conditions' with 'is_night', 'is_freezing', and 'tags' (e.g., ['night', 'freezing']). "
+                "Consider weather/visibility in triage: freezing conditions affect braking distance, night reduces visibility. "
+                "Adjust severity and directive accordingly (e.g., brake failure in freezing = higher severity). "
+            ) + schema + autonomy
         # grading
         if lang == "en":
             return base + (
                 " Task: grade the driver's run/shift and update the driver file. "
-                "Evaluate: early departures (delay_sec < early_threshold_sec only), hard braking, hard acceleration, jerk/passenger comfort, speeding (only when speed limit known), "
+                "Evaluate: early departures (delay_sec < early_threshold_sec only), hard braking, hard acceleration, jerk/passenger comfort (comfort_score 0-100, standing_comfort_penalties), "
+                "speeding (only when speed limit known: max_overspeed_kmh, overspeed_duration_sec, speeding_count), "
                 "high-speed cornering (high lateral G), AI dispatch compliance, delay causes (TRAFFIC vs SLOW_DRIVING), and incidents. "
                 "CRITICAL: NEVER measure, mention, or penalize stop dwell time / time spent stopped at stops, because the driver intentionally holds at stops to burn early time. "
+                "CONDITIONS CONTEXT: The payload includes 'conditions' with 'is_night', 'is_freezing', and 'tags' (e.g., ['night', 'freezing']). "
+                "When is_freezing is true, braking thresholds are relaxed (winter conditions) - do NOT penalize careful winter braking as harshly as dry daytime braking. "
+                "When is_night is true, consider reduced visibility. "
                 "Be strict and escalate if recurring issues appear in driver history. "
                 "Return JSON with keys: score (0-100 int), rating (string), summary (string), critique (array of strings), action_items (array of strings), "
                 "recurring_issues (array of strings), strengths (array of strings), compliance_notes (array of strings), driver_file_note (string)."
             )
         return base + (
             " Feladat: értékeld a sofőr menetét/műszakját és frissítsd a sofőr aktát. "
-            "Értékeld: korai indulás (CSAK ha delay_sec < early_threshold_sec), erős fékezés, erős gyorsítás, rántás/utaskényelem, gyorshajtás (csak ha ismert a sebességhatár), "
+            "Értékeld: korai indulás (CSAK ha delay_sec < early_threshold_sec), erős fékezés, erős gyorsítás, rántás/utaskényelem (comfort_score 0-100, standing_comfort_penalties), "
+            "gyorshajtás (csak ha ismert a sebességhatár: max_overspeed_kmh, overspeed_duration_sec, speeding_count), "
             "nagy sebességű kanyarodás (magas oldalg-erő), AI utasítások betartása, késés okai (FORGALOM vs LASSÚ HALADÁS), incidensek. "
             "KRITIKUS: SOHA ne mérd, ne említsd és ne büntesd a megállóhelyi állásidőt / megállóban töltött időt, mert a sofőr szándékosan kivárja a korai időt. "
+            "FELTÉTELEK KONTEXTSZTUSZ: A payload tartalmazza a 'conditions' objektumot 'is_night', 'is_freezing', 'tags' mezőkkel (pl. ['night', 'freezing']). "
+            "Ha is_freezing igaz, a fékezési küszöbök lazulak (téli viszonyok) - NE büntesd a körültekintő téli fékezést olyan erősen, mint száraz nappali fékezést. "
+            "Ha is_night igaz, vegye figyelembe a csökkent láthatóságot. "
             "Légy szigorú, és súlyosbítsd a megállapítást, ha a hiba visszatérő a sofőr előéletében. "
             "Adj vissza JSON-t ezekkel a kulcsokkal: score (0-100 int), rating (string), summary (string), critique (string tömb), action_items (string tömb), "
             "recurring_issues (string tömb), strengths (string tömb), compliance_notes (string tömb), driver_file_note (string)."
@@ -420,13 +495,21 @@ class AIClient:
                 raise ValueError("no_choices")
             message = choices[0].get("message") or {}
             content = message.get("content")
+            # Handle content as array (e.g., OpenAI format with mixed parts)
             if isinstance(content, list):
                 parts = []
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        parts.append(str(part.get("text", "")))
+                    if isinstance(part, dict):
+                        # Handle text parts
+                        if part.get("type") == "text":
+                            parts.append(str(part.get("text", "")))
+                        # Ignore non-text parts (images, tool calls, etc.) with debug log
+                        else:
+                            logger.debug(f'_call: skipping non-text content part type={part.get("type")}')
                     elif isinstance(part, str):
                         parts.append(part)
+                    else:
+                        logger.debug(f'_call: skipping unknown content part type={type(part).__name__}')
                 content = "\n".join(parts)
             if content is None:
                 content = ""
@@ -437,6 +520,17 @@ class AIClient:
             # Some NIM thinking models return empty content but place the JSON in reasoning_content.
             if not raw_for_parse.strip():
                 reasoning_content = message.get("reasoning_content")
+                # Handle reasoning_content as array (some models return array)
+                if isinstance(reasoning_content, list):
+                    rc_parts = []
+                    for rc in reasoning_content:
+                        if isinstance(rc, dict) and rc.get("type") == "text":
+                            rc_parts.append(str(rc.get("text", "")))
+                        elif isinstance(rc, str):
+                            rc_parts.append(rc)
+                        else:
+                            logger.debug(f"_call: skipping non-text reasoning_content part type={type(rc).__name__}")
+                    reasoning_content = "\n".join(rc_parts)
                 if isinstance(reasoning_content, str) and reasoning_content.strip():
                     raw_for_parse = reasoning_content
 
@@ -488,6 +582,15 @@ class AIClient:
         severity_text = _as_text(raw_severity, 20)
         directive_title = _as_text(raw_title, 80)
         dispatch_message = _as_text(raw_message, 1000)
+        # Log silent coercions for debugging
+        if raw_status is not None and status_tag_text != str(raw_status):
+            logger.debug(f"normalize_ops_result: status_tag coerced from {raw_status!r} to {status_tag_text!r}")
+        if raw_severity is not None and severity_text != str(raw_severity):
+            logger.debug(f"normalize_ops_result: severity coerced from {raw_severity!r} to {severity_text!r}")
+        if raw_title is not None and directive_title != str(raw_title):
+            logger.debug(f"normalize_ops_result: directive_title coerced from {raw_title!r} to {directive_title!r}")
+        if raw_message is not None and dispatch_message != str(raw_message):
+            logger.debug(f"normalize_ops_result: dispatch_message coerced from {raw_message!r} to {dispatch_message!r}")
         if not status_tag_text or not directive_title or not dispatch_message:
             missing = []
             if not status_tag_text:
@@ -500,18 +603,31 @@ class AIClient:
 
         status_tag = _normalize_status_tag(status_tag_text, "FOLYTATJA")
         severity = _normalize_severity(severity_text, "LOW")
-        cancels_route = _as_bool(result.get("cancels_route"), False)
+        cancels_route_raw = result.get("cancels_route")
+        cancels_route = _as_bool(cancels_route_raw, False)
+        if cancels_route_raw is not None and cancels_route != bool(cancels_route_raw):
+            logger.debug(f"normalize_ops_result: cancels_route coerced from {cancels_route_raw!r} to {cancels_route!r}")
         target_stop = result.get("target_stop")
         if isinstance(target_stop, str):
             target_stop = target_stop.strip() or None
         else:
+            if target_stop is not None:
+                logger.debug(f"normalize_ops_result: target_stop coerced from {target_stop!r} (type: {type(target_stop).__name__}) to None")
             target_stop = None
-        require_user_stop_choice = _as_bool(result.get("require_user_stop_choice"), False)
-        requires_follow_up = _as_bool(result.get("requires_follow_up"), False)
+        require_user_stop_choice_raw = result.get("require_user_stop_choice")
+        require_user_stop_choice = _as_bool(require_user_stop_choice_raw, False)
+        if require_user_stop_choice_raw is not None and require_user_stop_choice != bool(require_user_stop_choice_raw):
+            logger.debug(f"normalize_ops_result: require_user_stop_choice coerced from {require_user_stop_choice_raw!r} to {require_user_stop_choice!r}")
+        requires_follow_up_raw = result.get("requires_follow_up")
+        requires_follow_up = _as_bool(requires_follow_up_raw, False)
+        if requires_follow_up_raw is not None and requires_follow_up != bool(requires_follow_up_raw):
+            logger.debug(f"normalize_ops_result: requires_follow_up coerced from {requires_follow_up_raw!r} to {requires_follow_up!r}")
         follow_up_hint = result.get("follow_up_hint")
         if isinstance(follow_up_hint, str):
             follow_up_hint = follow_up_hint.strip() or None
         else:
+            if follow_up_hint is not None:
+                logger.debug(f"normalize_ops_result: follow_up_hint coerced from {follow_up_hint!r} (type: {type(follow_up_hint).__name__}) to None")
             follow_up_hint = None
 
         # If AI picked a stop not in provided list, force local choice (no guessing).
@@ -585,13 +701,16 @@ class AIClient:
         lang = self._lang
         next_stops = _normalize_next_stops(payload.get("next_stops"))
         delay_sec = float(payload.get("delay_sec") or 0)
+        layover_sec = float(payload.get("layover_sec") or 600)
+        net_return_delay_sec = float(payload.get("net_return_delay_sec") or max(0, delay_sec - layover_sec))
         scheduled = float(payload.get("scheduled_runtime_sec") or 0)
         completion = float(payload.get("tour_completion_pct") or 0)
         remaining_ratio = max(0.0, 1.0 - (completion / 100.0))
         remaining_sec = scheduled * remaining_ratio
         ratio = (delay_sec / scheduled) if scheduled > 0 else 0
-        # Conservative fallback: only short-turn/cancel when clearly unrecoverable and early enough.
-        severe = ratio >= 0.8 or (remaining_sec > 0 and delay_sec > remaining_sec * 0.8 and completion < 85)
+        # Conservative fallback: only short-turn/cancel when net return delay is clearly unrecoverable and early enough.
+        # Use net_return_delay_sec for decision - if <= 0, delay is covered by layover.
+        severe = net_return_delay_sec > 0 and (ratio >= 0.8 or (remaining_sec > 0 and net_return_delay_sec > remaining_sec * 0.8 and completion < 85))
         target = next_stops[0] if next_stops else None
 
         if severe and target:
@@ -601,8 +720,12 @@ class AIClient:
             cancels_route = True
             require_choice = False
             action = "Új járat" if lang == "hu" else "New trip"
-            msg = (f"Központ: {int(delay_sec)} s késés, a hátralévő menetidővel nem hozható be. {target} megállóig közlekedjen, ott utascsere, forduljon vissza."
-                   if lang == "hu" else f"Control: {int(delay_sec)} s delay unrecoverable. Run to {target}, disembark, short-turn.")
+            if lang == "hu":
+                msg = (f"Központ: {int(delay_sec)} s késés (tartózkodás {int(layover_sec)} s után {int(net_return_delay_sec)} s visszaindulási késés), "
+                       f"a hátralévő menetidővel nem hozható be. {target} megállóig közlekedjen, ott utascsere, forduljon vissza.")
+            else:
+                msg = (f"Control: {int(delay_sec)} s delay (layover {int(layover_sec)} s, net return delay {int(net_return_delay_sec)} s) "
+                       f"unrecoverable with remaining runtime. Run to {target}, disembark, short-turn.")
             requires_follow_up = False
             follow_up_hint = None
         elif severe and not target:
@@ -613,20 +736,37 @@ class AIClient:
             require_choice = True
             target = None
             action = "Megálló mentése" if lang == "hu" else "Save stop"
-            msg = ("Központ: a késés nem hozható be, érvényes fordulómegálló nem érhető el. Válasszon megállót a helyi listából, ott utascsere és fordulás."
-                   if lang == "hu" else "Control: delay unrecoverable and no valid short-turn stop available. Select a stop locally, then short-turn.")
+            if lang == "hu":
+                msg = (f"Központ: {int(delay_sec)} s késés (tartózkodás {int(layover_sec)} s után {int(net_return_delay_sec)} s visszaindulási késés), "
+                       f"érvényes fordulómegálló nem érhető el. Válasszon megállót a helyi listából, ott utascsere és fordulás.")
+            else:
+                msg = (f"Control: {int(delay_sec)} s delay (layover {int(layover_sec)} s, net return delay {int(net_return_delay_sec)} s) "
+                       f"unrecoverable and no valid short-turn stop available. Select a stop locally, then short-turn.")
             requires_follow_up = False
             follow_up_hint = None
         else:
             status_tag = "FOLYTATJA"
             severity = "LOW"
-            directive_title = "Menet folytatása"
+            if net_return_delay_sec <= 0:
+                directive_title = "Menet folytatása (késés befér a tartózkodásba)"
+                if lang == "hu":
+                    msg = (f"Központ: vettem. {int(delay_sec)} s késés, de tartózkodás {int(layover_sec)} s miatt "
+                           f"visszaindulás nem késik ({int(net_return_delay_sec)} s). Folytassa az útvonalon, biztonságosan tartsa a menetrendet.")
+                else:
+                    msg = (f"Control: received. {int(delay_sec)} s delay absorbed by {int(layover_sec)} s layover, "
+                           f"net return delay {int(net_return_delay_sec)} s. Continue service, keep timetable safely.")
+            else:
+                directive_title = "Menet folytatása"
+                if lang == "hu":
+                    msg = (f"Központ: vettem. {int(delay_sec)} s késés, nettó visszaindulási késés {int(net_return_delay_sec)} s. "
+                           f"Folytassa az útvonalon, a késést ne növelje, biztonságosan tartsa a menetrendet.")
+                else:
+                    msg = (f"Control: received. {int(delay_sec)} s delay, net return delay {int(net_return_delay_sec)} s. "
+                           f"Continue service. Do not increase delay; keep timetable safely.")
             cancels_route = False
             require_choice = False
             target = None
             action = "Vettem" if lang == "hu" else "Acknowledged"
-            msg = ("Központ: vettem. Folytassa az útvonalon, a késést ne növelje, biztonságosan tartsa a menetrendet."
-                   if lang == "hu" else "Control: continue service. Do not increase delay; keep timetable safely.")
             requires_follow_up = False
             follow_up_hint = None
 
@@ -813,6 +953,14 @@ class AIClient:
         max_delay = float(m.get("max_delay_sec") or 0)
         delay_reason = str(payload.get("trip", {}).get("delay_reason") or "")
 
+        # NEW: Passenger Comfort / G-Force Envelope
+        comfort_score = float(m.get("comfort_score") or 100.0)
+        standing_comfort_penalties = int(m.get("standing_comfort_penalties") or 0)
+
+        # NEW: Speed-Limit Delta & Zone Awareness
+        max_overspeed_kmh = float(m.get("max_overspeed_kmh") or 0.0)
+        overspeed_duration_sec = float(m.get("overspeed_duration_sec") or 0.0)
+
         def penalize(points: int, msg_hu: str, msg_en: str, issue_key: str = "", action_hu: str = "", action_en: str = ""):
             nonlocal score
             score -= points
@@ -839,6 +987,29 @@ class AIClient:
         if delay_reason == "SLOW_DRIVING" and max_delay >= float(payload.get("trip", {}).get("scheduled_runtime_sec") or 0) * 0.5:
             penalize(10, "A késés oka lassú haladás. Ez üzemviteli hiba.", "Delay cause was slow driving. Operational failure.", "Lassú haladás miatti késés / Delay from slow driving", "Tartsa a forgalom ritmusát szabályosan.", "Keep lawful traffic pace.")
 
+        # NEW: Passenger comfort penalty based on comfort_score
+        if comfort_score < 100.0:
+            # Penalize based on how much comfort score was lost (0-100 scale)
+            comfort_loss = 100.0 - comfort_score
+            if comfort_loss > 0:
+                # Scale: up to 15 points for comfort issues
+                penalty_points = min(15, int(comfort_loss * 0.3))
+                if penalty_points > 0:
+                    penalize(penalty_points, f"Utaskényelem csökkenése (comfort_score: {comfort_score:.1f}).", f"Passenger comfort reduced (comfort_score: {comfort_score:.1f}).", "Utaskényelem / Passenger comfort", "Kerülje a hirtelen fékezéseket és gyorsításokat.", "Avoid harsh braking and acceleration.")
+
+        # NEW: Speed-limit delta penalties
+        if max_overspeed_kmh > 0:
+            # Penalize based on max overspeed
+            if max_overspeed_kmh > 10.0:
+                penalize(12, f"Maximális túllépés: {max_overspeed_kmh:.1f} km/h.", f"Max overspeed: {max_overspeed_kmh:.1f} km/h.", "Túllépés / Overspeed", "Tartsa a sebességhatárt szigorúan.", "Strictly observe speed limits.")
+            elif max_overspeed_kmh > 5.0:
+                penalize(8, f"Túllépés: {max_overspeed_kmh:.1f} km/h.", f"Overspeed: {max_overspeed_kmh:.1f} km/h.", "Túllépés / Overspeed", "Tartsa a sebességhatárt.", "Observe speed limits.")
+        if overspeed_duration_sec > 30.0:
+            # Penalize sustained overspeed
+            penalty_points = min(10, int(overspeed_duration_sec / 30))
+            if penalty_points > 0:
+                penalize(penalty_points, f"Hosszú ideig tartó túllépés ({overspeed_duration_sec:.0f} mp).", f"Sustained overspeed ({overspeed_duration_sec:.0f} s).", "Tartós túllépés / Sustained overspeed", "Kerülje a tartós gyorshajtást.", "Avoid sustained speeding.")
+
         repeated = [r for r in recurring if r.lower() in prev_issues]
         if repeated:
             score -= min(10, 3 * len(repeated))
@@ -847,9 +1018,11 @@ class AIClient:
 
         if early == 0:
             strengths.append("Nem volt korai indulás." if lang == "hu" else "No early departures.")
-        if speeding == 0 and high_g == 0:
+        if speeding == 0 and high_g == 0 and max_overspeed_kmh == 0:
             strengths.append("Sebesség/kanyarodás terén nem volt kritikus hiba." if lang == "hu" else "No critical speeding/cornering issue.")
-        if hard_brakes == 0 and hard_accels == 0:
+        if hard_brakes == 0 and hard_accels == 0 and comfort_score >= 95.0:
+            strengths.append("Sima járművezetés, kiváló utaskényelem." if lang == "hu" else "Smooth driving, excellent passenger comfort.")
+        elif hard_brakes == 0 and hard_accels == 0:
             strengths.append("Sima járművezetés." if lang == "hu" else "Smooth driving.")
 
         score = max(0, min(100, int(round(score))))

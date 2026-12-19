@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VONALŐR — Fődiszpécser</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%230d1b2a' rx='6' width='32' height='32'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='16' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" sizes="32x32" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%230d1b2a' rx='6' width='32' height='32'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='16' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Crect fill='%230d1b2a' rx='36' width='180' height='180'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='central' text-anchor='middle' font-family='system-ui, sans-serif' font-weight='800' font-size='90' fill='%23f0c24a'%3EV%3C/text%3E%3C/svg%3E" />
+</head>
+<body>
+  <div class="app" id="app">
+    <!-- Compact BKK FUTÁR OBU top bar -->
+    <header class="obu-bar focus-panel" id="telemetryTopBar" tabindex="0">
+      <div class="obu-brand">
+        <span class="obu-brand-mark">BKK FUTÁR</span>
+        <span class="obu-brand-sub">VONALŐR</span>
+      </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblRoute">Viszonylat</span>
+        <span class="obu-value mono" id="valRoute">—</span>
+      </div>
+      <div class="obu-cell obu-cell-wide">
+        <span class="obu-label" id="lblBus">Busz</span>
+        <span class="obu-value" id="valBus">—</span>
+      </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblDelay">Késés</span>
+        <span class="obu-value mono" id="valDelay">--:--</span>
+      </div>
+      <div class="obu-cell">
+        <span class="obu-label" id="lblGameTime">Játékidő</span>
+        <span class="obu-value mono" id="valGameTime">--:--</span>
+      </div>
+      <div class="obu-cell obu-cell-wide">
+        <span class="obu-label" id="lblCompletion">Útvonal</span>
+        <span class="obu-value mono"><span id="valCompletion">0%</span> <span class="obu-sep">·</span> <span id="valStop">—</span></span>
+      </div>
+      <div class="obu-cell obu-cell-status">
+        <span class="obu-label" id="lblConn">OMSI</span>
+        <span class="obu-status" id="valConn"><span class="dot" id="connDot"></span><span id="connText">NINCS JEL</span></span>
+      </div>
+      <!-- hidden compat elements for existing JS hooks -->
+      <span id="udpStatus" style="display:none">NINCS JEL</span>
+      <span id="wsStatus" style="display:none">Nincs kapcsolat</span>
+      <span id="lastPacketMeta" style="display:none">—</span>
+      <span id="telemetryMeta" style="display:none">—</span>
+      <span id="lblStop" style="display:none">Aktuális megálló:</span>
+      <span id="lblNextStops" style="display:none">Következő megállók:</span>
+      <span id="valNextStops" style="display:none">—</span>
+      <span id="brandSub" style="display:none">Vonalőr by Fődiszpécser</span>
+      <span id="hdrTerminal" style="display:none">FUTÁR OBU TERMINÁL</span>
+    </header>
+
+    <nav class="tabs" aria-label="Fő navigáció">
+      <button class="tab-btn active" data-tab="terminal" id="tabBtnTerminal">Terminál</button>
+      <button class="tab-btn" data-tab="profile" id="tabBtnProfile">Sofőr akta</button>
+      <button class="tab-btn" data-tab="logbook" id="tabBtnLogbook">Naplókönyv</button>
+      <button class="tab-btn" data-tab="events" id="tabBtnEvents">Eseménynapló</button>
+      <button class="tab-btn" data-tab="settings" id="tabBtnSettings">Beállítások</button>
+      <button class="tab-btn" data-tab="telemetry" id="tabBtnTelemetry">Telemetria</button>
+    </nav>
+
+    <main class="main">
+      <!-- TERMINAL TAB -->
+      <section class="tab-panel active" id="tab-terminal">
+        <div class="panel-grid">
+
+          <!-- FUTÁR-style reminders (dismissible) -->
+          <div class="panel span-2 focus-panel" id="reminderPanel" style="display:none;" tabindex="0">
+            <div class="panel-header compact">
+              <h2 id="hdrReminders">FUTÁR emlékeztető</h2>
+              <div class="panel-meta" id="reminderHint">Kattints a kártyára az eltüntetéshez</div>
+            </div>
+            <div class="reminder-cards" id="reminderCards"></div>
+          </div>
+
+          <div class="panel span-2 focus-panel" id="dispatchPanel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrDispatch">Diszpécser / AI döntések</h2>
+              <div class="panel-meta" id="dispatchMeta">—</div>
+            </div>
+
+            <div id="delayPromptBox" class="action-box hidden focus-panel" aria-live="polite" tabindex="0">
+              <div class="action-box-title" id="delayPromptTitle">Késés oka?</div>
+              <div class="action-box-body">
+                <p class="muted" id="delayPromptText">50%+ késés észlelve. Válaszd ki a késés okát.</p>
+                <div class="button-row">
+                  <button class="btn btn-primary" id="btnReasonTraffic">Forgalom</button>
+                  <button class="btn btn-primary" id="btnReasonSlow">Lassú haladás</button>
+                </div>
+                <p class="muted small-note" id="delayPromptWaiting">Várakozás a sofőr válaszára...</p>
+              </div>
+            </div>
+
+            <div id="customStopBox" class="action-box hidden focus-panel" tabindex="0">
+              <div class="action-box-title" id="customStopTitle">Válassz egy megállót!</div>
+              <div class="action-box-body">
+                <p class="muted" id="customStopText">Az AI nem tudott biztos fordulómegállót választani. Add meg kézzel (nem indul új AI hívás).</p>
+                <div class="form-row wrap">
+                  <input type="text" id="customStopInput" class="input" list="nextStopsDatalist" placeholder="Írd be vagy válaszd ki a megállót" />
+                  <datalist id="nextStopsDatalist"></datalist>
+                  <button class="btn btn-primary" id="btnSaveCustomStop">Megálló mentése</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="dispatchDecisionBox" class="dispatch-box">
+              <div class="muted" id="dispatchEmpty">Nincs aktív üzenet.</div>
+              <div id="dispatchContent" class="hidden">
+                <div class="dispatch-grid">
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblDecision">Döntés</div>
+                    <div class="field-value" id="valDecision">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblSaveable">Még menthető</div>
+                    <div class="field-value" id="valSaveable">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblTargetStop">Cél megálló</div>
+                    <div class="field-value" id="valTargetStop">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblAction">Művelet</div>
+                    <div class="field-value" id="valActionLabel">—</div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblCompliance">Megfelelés</div>
+                    <div class="field-value"><span class="compliance-pill hidden" id="valCompliance"></span></div>
+                  </div>
+                  <div class="dispatch-field">
+                    <div class="field-label" id="lblActionAck">Megjegyzés</div>
+                    <div class="field-value"><button class="btn btn-secondary" id="btnAcknowledgeAction" style="display:none;">Megjegyzés</button></div>
+                  </div>
+                </div>
+                <div class="dispatch-message">
+                  <div class="field-label" id="lblDispatchMsg">Üzenet</div>
+                  <div class="message-text" id="valDispatchMessage">—</div>
+                </div>
+                <div class="button-row" id="warningActionRow" style="display:none;">
+                  <button class="btn btn-danger" id="btnResolveWarning">Új járat</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel focus-panel" id="incidentPanel" tabindex="0">
+              <div class="panel-header">
+                <h2 id="hdrIncident">Esemény / incidens bejelentése</h2>
+              </div>
+              <div class="incident-grid">
+                <button class="btn btn-secondary incident-btn" data-incident="BREAKDOWN" id="btnIncBreakdown">Műszaki hiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="DOOR_FAILURE" id="btnIncDoor">Ajtóhiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="ELECTRONICS_FAILURE" id="btnIncElec">Elektronikai hiba</button>
+                <button class="btn btn-secondary incident-btn" data-incident="CRASH" id="btnIncCrash">Baleset</button>
+                <button class="btn btn-secondary incident-btn" data-incident="ROUTE_CLOSED" id="btnIncRouteClosed">Útlezárás</button>
+              </div>
+              <div class="form-stack">
+                <label class="field-label" for="customIncidentText" id="lblCustomIncident">Egyedi bejelentés</label>
+                <textarea id="customIncidentText" class="input textarea" rows="2" placeholder="Egyedi incidens rövid leírása"></textarea>
+                <label class="field-label" for="incidentNote" id="lblIncidentNote">Megjegyzés</label>
+                <textarea id="incidentNote" class="input textarea" rows="2" placeholder="Megjegyzés (opcionális)"></textarea>
+                <div class="button-row wrap">
+                  <button class="btn btn-warning" id="btnSendCustomIncident">Egyedi bejelentés küldése</button>
+                  <button class="btn btn-danger" id="btnEndShift">Műszak vége / Értékelés</button>
+                </div>
+                <div class="muted small-note" id="incidentHint">Az AI csak bejelentéskor / döntési kapunál hívódik. Nincs folyamatos AI hívás.</div>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </section>
+
+      <!-- PROFILE TAB -->
+      <section class="tab-panel" id="tab-profile">
+        <div class="panel-grid">
+          <div class="panel focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrProfile">Sofőr akta</h2>
+              <div class="button-row">
+                <button class="btn btn-secondary btn-small" id="btnRefreshProfile">Frissítés</button>
+                <button class="btn btn-danger btn-small" id="btnResetProfile">Sofőr akta törlése</button>
+              </div>
+            </div>
+            <div class="profile-summary">
+              <div class="summary-row"><span class="summary-label" id="lblOverall">Összesített értékelés</span><span class="summary-value" id="profileOverall">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblRuns">Értékelt menetek</span><span class="summary-value mono" id="profileRuns">0</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblAvgScore">Átlagpontszám</span><span class="summary-value mono" id="profileAvg">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblLastUpdate">Utolsó frissítés</span><span class="summary-value mono" id="profileUpdated">—</span></div>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblRecurring">Visszatérő hibák</div>
+              <ul class="plain-list" id="profileRecurring"></ul>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblStrengths">Erősségek</div>
+              <ul class="plain-list" id="profileStrengths"></ul>
+            </div>
+            <div class="profile-block">
+              <div class="field-label" id="lblDriverNote">Ellenőri megjegyzés</div>
+              <div class="message-text" id="profileNote">—</div>
+            </div>
+          </div>
+
+          <div class="panel focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrGrades">Korábbi értékelések</h2>
+            </div>
+            <div id="gradesList" class="grades-list">
+              <div class="muted" id="gradesEmpty">Még nincs értékelés.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="panel-grid">
+          <div class="panel span-2 focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrSettings">Beállítások</h2>
+              <div class="muted small-note" id="settingsStatus">—</div>
+            </div>
+            <form id="settingsForm" class="settings-form" autocomplete="off">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label class="field-label" for="cfgApiKey" id="lblApiKey">NVIDIA API kulcs</label>
+                  <input type="password" id="cfgApiKey" class="input" placeholder="Hagyd üresen a meglévő kulcs megtartásához" />
+                  <div class="muted small-note" id="apiKeyStatus">Nincs kulcs beállítva</div>
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgBaseUrl" id="lblBaseUrl">NVIDIA Base URL</label>
+                  <input type="text" id="cfgBaseUrl" class="input" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgModel" id="lblModel">Modell</label>
+                  <input type="text" id="cfgModel" class="input" placeholder="moonshotai/kimi-k3.1-pro" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgReasoning" id="lblReasoning">Reasoning effort (üres = kikapcsolva)</label>
+                  <input type="text" id="cfgReasoning" class="input" placeholder="low / medium / high / üres" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgLang" id="lblLang">Nyelv</label>
+                  <select id="cfgLang" class="input">
+                    <option value="hu">Magyar (hu)</option>
+                    <option value="en">English (en)</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgUdpPort" id="lblUdpPort">UDP port</label>
+                  <input type="number" id="cfgUdpPort" class="input" min="1" max="65535" />
+                </div>
+              </div>
+
+              <div class="settings-subhdr" id="hdrThresholds">Küszöbértékek</div>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label class="field-label" for="cfgEarly" id="lblEarly">Korai indulás küszöb (mp, negatív)</label>
+                  <input type="number" id="cfgEarly" class="input" step="1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHardBrake" id="lblHardBrake">Erős fékezés (m/s²)</label>
+                  <input type="number" id="cfgHardBrake" class="input" step="0.1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHardAccel" id="lblHardAccel">Erős gyorsítás (m/s²)</label>
+                  <input type="number" id="cfgHardAccel" class="input" step="0.1" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="cfgHighLatG" id="lblHighLatG">Nagy oldalg-erő (g)</label>
+                  <input type="number" id="cfgHighLatG" class="input" step="0.01" />
+                </div>
+              </div>
+
+              <div class="button-row">
+                <button type="submit" class="btn btn-primary" id="btnSaveSettings">Mentés</button>
+              </div>
+              <p class="muted small-note" id="settingsNote">
+                Az API kulcsot a <code>.env</code> fájlba vagy ide mentsd. A kulcsot a backend a <code>data/config.json</code>-ba menti (helyi használatra). A repo-ba ne commitold a <code>.env</code>-et.
+              </p>
+
+              <div class="settings-subhdr" id="hdrDanger">Sofőr akta</div>
+              <div class="button-row">
+                <button type="button" class="btn btn-danger" id="btnResetProfileSettings">Sofőr akta törlése</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- LOGBOOK TAB -->
+      <section class="tab-panel" id="tab-logbook">
+        <div class="panel-grid">
+          <div class="panel span-2 focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrLogbook">Naplókönyv</h2>
+              <div class="button-row">
+                <button class="btn btn-primary" id="btnNewLogEntry">Új bejegyzés</button>
+                <button class="btn btn-secondary" id="btnRefreshLogbook">Frissítés</button>
+              </div>
+            </div>
+            <div id="logbookList" class="logbook-list">
+              <div class="muted" id="logbookEmpty">Még nincs bejegyzés. Kattints az "Új bejegyzés" gombra.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- EVENTS TAB -->
+      <section class="tab-panel" id="tab-events">
+        <div class="panel-grid">
+          <div class="panel span-2 focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrEvents">Eseménynapló</h2>
+              <div class="button-row">
+                <button class="btn btn-secondary btn-small" id="btnRefreshEvents">Frissítés</button>
+                <button class="btn btn-secondary btn-small" id="btnClearEvents">Törlés</button>
+              </div>
+            </div>
+            <div id="eventsList" class="events-list">
+              <div class="muted" id="eventsEmpty">Még nincs esemény.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TELEMETRY TAB -->
+      <section class="tab-panel" id="tab-telemetry">
+        <div class="panel focus-panel" tabindex="0">
+          <div class="panel-header">
+            <h2 id="hdrTelemetry">Élő telemetria (utolsó UDP csomag)</h2>
+            <div class="panel-meta mono" id="telemetryMeta">—</div>
+          </div>
+          <pre class="json-view" id="telemetryJson">Még nem érkezett telemetria.</pre>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-left mono">VONALŐR / FUTÁR OBU TERMINAL</div>
+      <div class="footer-right muted" id="footerHint">Tablet / LAN használatra. Nincs hang. Nincs folyamatos AI hívás. <a href="/debug" style="color:#f0c24a;">AI debug</a></div>
+  </footer>
+
+  <!-- Logbook Entry Modal -->
+  <div class="modal hidden" id="logbookModal" tabindex="-1" role="dialog" aria-labelledby="logbookModalTitle" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="logbookModalTitle">Új naplóbejegyzés</h3>
+        <button class="modal-close" id="logbookModalClose" aria-label="Bezárás">×</button>
+      </div>
+      <form id="logbookForm" class="modal-body">
+        <input type="hidden" id="logbookEntryId" name="entry_id">
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="field-label" for="logbookRoute">Jármű/Vonat</label>
+            <input type="text" id="logbookRoute" name="route" class="input" placeholder="pl. 200E, Volvo 7900">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookBusType">Busz típusa</label>
+            <input type="text" id="logbookBusType" name="bus_type" class="input" placeholder="pl. Volvo 7900, Solaris Urbino">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookStartTime">Indulás</label>
+            <input type="datetime-local" id="logbookStartTime" name="start_time" class="input">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookEndTime">Érkezés</label>
+            <input type="datetime-local" id="logbookEndTime" name="end_time" class="input">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDuration">Időtartam (perc)</label>
+            <input type="number" id="logbookDuration" name="duration_minutes" class="input" min="0" placeholder="pl. 45">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDistance">Távolság (km)</label>
+            <input type="number" id="logbookDistance" name="distance_km" class="input" step="0.1" min="0" placeholder="pl. 12.5">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookDelay">Késés (mp)</label>
+            <input type="number" id="logbookDelay" name="delay_sec" class="input" placeholder="pl. 300 (pozitív = késés, negatív = előrébb)">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookIncidents">Incidensek száma</label>
+            <input type="number" id="logbookIncidents" name="incidents_count" class="input" min="0" value="0">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="logbookGrade">Értékelés pontszám</label>
+            <input type="number" id="logbookGrade" name="grade_score" class="input" min="0" max="100" placeholder="pl. 85">
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="logbookNotes">Megjegyzések</label>
+          <textarea id="logbookNotes" name="notes" class="input textarea" rows="4" placeholder="Bármilyen fontos információ az útról..."></textarea>
+        </div>
+        <div class="button-row">
+          <button type="button" class="btn btn-secondary" id="btnCancelLogEntry">Mégse</button>
+          <button type="submit" class="btn btn-primary" id="btnSaveLogEntry">Mentés</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+  <!-- Terminus Ready Modal -->
+  <div class="modal hidden" id="terminusModal" tabindex="-1" role="dialog" aria-labelledby="terminusModalTitle" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content terminus-modal-content">
+      <div class="modal-header">
+        <h3 id="terminusModalTitle">Járat befejezve</h3>
+        <button class="modal-close" id="terminusModalClose" aria-label="Bezárás">×</button>
+      </div>
+      <div class="modal-body terminus-modal-body">
+        <div class="terminus-icon">✓</div>
+        <h4 id="terminusModalMessage">A járat befejeződött. Szeretnéd most értékelni, vagy később?</h4>
+        <p class="muted small-note">A késés és megfelelési adatok rögzítve lettek.</p>
+        <div class="button-row">
+          <button class="btn btn-primary" id="btnGradeNow">Értékelés most</button>
+          <button class="btn btn-secondary" id="btnDismissTerminus">Mégse</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261219"></script>
+</body>
+</html>

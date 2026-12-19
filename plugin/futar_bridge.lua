@@ -20,8 +20,30 @@ local API_PROBE_DONE = false
 local API_PROBE_MAX_KEYS = 120
 local API_PROBE_MAX_VALUE_LEN = 96
 
+-- ============================================================
+-- Bridge Schema Versioning & Heartbeat
+-- ============================================================
+local BRIDGE_SCHEMA_VERSION = 1       -- Increment on breaking telemetry/command changes
+local BRIDGE_PROTOCOL_VERSION = "1.0" -- Semantic version string
+local HEARTBEAT_INTERVAL_SEC = 10.0   -- Heartbeat send interval
+local HEARTBEAT_TIMEOUT_SEC = 30.0    -- Consider backend dead after this many seconds
+local LAST_HEARTBEAT_RECV = 0         -- Timestamp of last backend heartbeat received
+local BACKEND_CONNECTED = false       -- Backend connection state
+
+-- Heartbeat payload structure
+local function make_heartbeat()
+  return {
+    type = "heartbeat",
+    schema_version = BRIDGE_SCHEMA_VERSION,
+    protocol_version = BRIDGE_PROTOCOL_VERSION,
+    timestamp = os.time(),
+    plugin_status = "ok",
+  }
+end
+
 -- FUTÁR message queue (shown sequentially)
 local futar_messages = {}
+local MAX_QUEUE_SIZE = 50
 local futar_current_msg = nil
 local futar_msg_start = 0
 local futar_msg_duration = 8.0  -- seconds per message
@@ -145,6 +167,33 @@ local function read_string(candidates)
 end
 
 -- -------------------------
+-- Safe in-game notifications (read-only display hooks)
+-- -------------------------
+local function notify_game(title, text, severity)
+  -- Use omsi.game.notify for native pop-up notifications
+  -- severity: "info" | "warning" | "critical"
+  if not omsi or not omsi.game or not omsi.game.notify then return false end
+  local sev = severity or "info"
+  if sev ~= "info" and sev ~= "warning" and sev ~= "critical" then sev = "info" end
+  local t = trim_string(title or "", 48)
+  local txt = trim_string(text or "", 180)
+  local ok = pcall(function()
+    return omsi.game.notify(t, txt, sev)
+  end)
+  return ok
+end
+
+local function message_game(text)
+  -- Use omsi.message for simple in-game messages
+  if not omsi or not omsi.message then return false end
+  local txt = trim_string(text or "", 180)
+  local ok = pcall(function()
+    return omsi.message(txt)
+  end)
+  return ok
+end
+
+-- -------------------------
 -- FUTÁR Display Functions
 -- -------------------------
 local function futar_set_line(line)
@@ -202,6 +251,7 @@ end
 
 local function futar_show_message(text, duration)
   -- Queue a message to be shown on FUTÁR display
+  if #futar_messages >= MAX_QUEUE_SIZE then table.remove(futar_messages, 1) end
   table.insert(futar_messages, {text = text, duration = duration or futar_msg_duration})
 end
 
@@ -292,6 +342,41 @@ local function handle_command(cmd)
     
   elseif cmd_type == "restore" then
     futar_restore_normal()
+    
+  elseif cmd_type == "heartbeat" then
+    -- Backend heartbeat received
+    LAST_HEARTBEAT_RECV = os.clock()
+    if not BACKEND_CONNECTED then
+      BACKEND_CONNECTED = true
+      print("[VONALOR] Backend connected (heartbeat received)")
+    end
+    -- Optionally reply with our own heartbeat
+    -- (uncomment if bidirectional heartbeat needed)
+    -- send_udp(encode_json(make_heartbeat()))
+
+  elseif cmd_type == "notify" then
+    -- One-way safe in-game notification pop-up via omsi.game.notify
+    -- Whitelist: { cmd="notify", title="string(<=48)", text="string(<=180)", severity="info"|"warning"|"critical" }
+    local title = payload.title
+    local text = payload.text
+    local severity = payload.severity
+    if title and text then
+      local ok = notify_game(title, text, severity)
+      if ok then
+        print("[VONALOR] In-game notification sent: " .. trim_string(title, 48))
+      end
+    end
+
+  elseif cmd_type == "message" then
+    -- One-way safe in-game message via omsi.message
+    -- Whitelist: { cmd="message", text="string(<=180)" }
+    local text = payload.text
+    if text then
+      local ok = message_game(text)
+      if ok then
+        print("[VONALOR] In-game message sent: " .. trim_string(text, 180))
+      end
+    end
   end
 end
 
@@ -863,7 +948,7 @@ local function collect_telemetry()
       if #found >= 80 then break end
     end
   end
-  local debug_probe = { delay_sec_resolved = delay_sec, delay_sec_raw = delay_sec_raw, progress_resolved = tour_completion_pct, progress_raw = progress_raw, scheduled_runtime_sec = scheduled_runtime_sec, remaining_runtime_sec = timing.remaining_runtime_sec, elapsed_runtime_sec = timing.elapsed_runtime_sec, next_stops_resolved = next_stops, clock_resolved = in_game_time, probed_key_count = #probe_names, found = found }
+  local debug_probe = { delay_sec_resolved = delay_sec, delay_sec_raw = delay_sec_raw, progress_resolved = tour_completion_pct, progress_raw = progress_raw, scheduled_runtime_sec = scheduled_runtime_sec, remaining_runtime_sec = timing.remaining_runtime_sec, elapsed_runtime_sec = timing.elapsed_runtime_sec, next_stops_resolved = next_stops, clock_resolved = in_game_time, probed_key_count = #probe_names }
   if DEBUG_KEYS_ONCE then
     DEBUG_KEYS_ONCE = false
     pcall(function()
@@ -901,6 +986,8 @@ local function collect_telemetry()
     in_game_time = in_game_time,
     ambient_temp_c = read_ambient_temp_c(),
     debug_probe = debug_probe,
+    bridge_schema_version = BRIDGE_SCHEMA_VERSION,
+    bridge_protocol_version = BRIDGE_PROTOCOL_VERSION,
   }
   prev_speed_mps = speed_kmh * (1000.0 / 3600.0)
   prev_time_unix = now
@@ -922,12 +1009,36 @@ end
 -- -------------------------
 -- Main tick
 -- -------------------------
+local last_heartbeat_sent = 0
+local last_backend_check = 0
+
 local function tick()
   -- Process FUTÁR message queue
   futar_process_messages()
   
   -- Poll backend commands
   poll_commands()
+  
+  local now = os.clock()
+  
+  -- Send heartbeat to backend periodically
+  if now - last_heartbeat_sent >= HEARTBEAT_INTERVAL_SEC then
+    local hb = make_heartbeat()
+    local hb_payload = encode_json(hb)
+    send_udp(hb_payload)
+    last_heartbeat_sent = now
+  end
+  
+  -- Check backend connection health (less frequent)
+  if now - last_backend_check >= 5.0 then
+    if BACKEND_CONNECTED and (now - LAST_HEARTBEAT_RECV) > HEARTBEAT_TIMEOUT_SEC then
+      BACKEND_CONNECTED = false
+      print("[VONALOR] Backend connection lost (heartbeat timeout)")
+      -- Optionally show warning on FUTÁR
+      futar_show_message({text = "KÖZPONT: KAPCSOLAT ELVESZETT", text2 = "Próbálkozás újracsatlakozásra...", duration = 10.0})
+    end
+    last_backend_check = now
+  end
   
   -- Collect and send telemetry
   local ok, telemetry_or_err = pcall(collect_telemetry)

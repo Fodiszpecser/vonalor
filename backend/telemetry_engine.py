@@ -6,6 +6,7 @@ import math
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 EngineLog = Callable[[str, Dict[str, Any]], None]
@@ -26,7 +27,12 @@ INTERNAL_LOG_TYPES: Set[str] = {
     "bus_start_detected", "reminder_dismissed", "udp_started", "udp_stopped",
     "server_started", "config_updated", "profile_reset", "trip_reset",
     "trip_rollover", "delay_reason_flash", "custom_stop_selected",
+    "shift_completed",
 }
+
+# Shift history persistence
+SHIFT_HISTORY_PATH = Path(__file__).parent.parent / "data" / "shift_history.json"
+MAX_SHIFT_HISTORY = 20
 
 
 def now() -> float:
@@ -147,7 +153,7 @@ class TelemetryEngine:
         # Tiered delay gates state
         self._delay_gate_tier1_active = False  # Tier 1: subtle warning (|delay| >= 180s)
         self._delay_gate_tier2_armed = True   # Tier 2: AI gate armed (re-arms on recovery)
-        self._delay_gate_tier2_fired = False  # Tier 2 fired for current trip
+        self._delay_gate_tier2_fired = False  # Tier 2 fired for current trip (reset only in reset_trip)
         self._delay_gate_last_fired_trip = None  # Track which trip Tier 2 fired on
 
         self.trip_id = uuid.uuid4().hex[:10]
@@ -172,6 +178,50 @@ class TelemetryEngine:
         self.dismissed_reminder_ids: Set[str] = set()
         self.emitted_reminder_ids: Set[str] = set()
         self._last_reminder_flash = 0.0
+
+        # ============================================================
+        # NEW: Pause Freeze & Terminus Auto-Prompt state
+        # ============================================================
+        self.sim_paused: bool = False
+        self._last_in_game_time: Optional[str] = None
+        self._last_progress_ts: Optional[float] = None
+        self._terminus_ready: bool = False
+        self._terminus_ready_dismissed: bool = False  # Track if dismissed for this trip
+        self._door_open_moving_count: int = 0
+        self._door_open_moving_last: Optional[str] = None  # Track debouncing
+        self._short_stop_count: int = 0
+        self._current_stop_dwell_start: Optional[float] = None
+        self._last_current_stop: Optional[str] = None
+        self._stop_dwell_doors_open: bool = False
+
+        # ============================================================
+        # NEW: Passenger Comfort / G-Force Envelope
+        # ============================================================
+        self._comfort_score: float = 100.0
+        self._standing_comfort_penalties: int = 0
+        self._last_comfort_event_ts: Optional[float] = None  # Debouncing cooldown
+
+        # ============================================================
+        # NEW: Speed-Limit Delta & Zone Awareness
+        # ============================================================
+        self._max_overspeed_kmh: float = 0.0
+        self._overspeed_duration_sec: float = 0.0
+        self._speeding_count: int = 0
+        self._in_overspeed: bool = False
+        self._overspeed_start_ts: Optional[float] = None
+        self._last_packet_ts: Optional[float] = None  # For packet gap tracking
+
+        # ============================================================
+        # NEW: Signal / Bridge Watchdog & Packet-Loss Counter
+        # ============================================================
+        self._dropped_or_stale_gaps: int = 0
+        self._last_packet_gap_start: Optional[float] = None
+
+        # ============================================================
+        # NEW: Incident Cooldown / Duplicate-Spam Guard
+        # ============================================================
+        self._last_incident_signature: Optional[str] = None  # (type|custom|note)
+        self._last_incident_ts: Optional[float] = None
 
     # ------------------------------------------------------------------ logging
     def _log(self, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
@@ -291,12 +341,25 @@ class TelemetryEngine:
         self.config = dict(config or {})
 
     async def _handle_datagram(self, data: bytes, addr: Any) -> None:
+        # Handle empty or oversized packets
+        if not data:
+            return
+        if len(data) > 65536:
+            print(f"[telemetry] oversized UDP packet from {addr}: {len(data)} bytes")
+            return
         try:
-            payload = json.loads(data.decode("utf-8", errors="replace"))
+            text = data.decode("utf-8", errors="replace")
+            if not text.strip():
+                return
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            print(f"[telemetry] invalid JSON from {addr}: {exc}")
+            return
         except Exception as exc:
-            print(f"[telemetry] invalid UDP packet from {addr}: {exc}")
+            print(f"[telemetry] decode error from {addr}: {exc}")
             return
         if not isinstance(payload, dict):
+            print(f"[telemetry] non-dict payload from {addr}: {type(payload).__name__}")
             return
         await self.handle_packet(payload, addr)
 
@@ -366,6 +429,8 @@ class TelemetryEngine:
         tel["speed_kmh"] = to_float(first_live(data, "speed_kmh", "speed", "sebesseg")) or 0.0
         tel["accel_ms2"] = to_float(first_live(data, "accel_ms2", "acceleration", "accel"))
         tel["lateral_g"] = to_float(first_live(data, "lateral_g", "lateral_accel_g"))
+        tel["speed_limit_kmh"] = to_float(first_live(data, "speed_limit_kmh", "speed_limit", "limit_kmh"))
+        tel["ambient_temp_c"] = to_float(first_live(data, "ambient_temp_c", "ambient_temp", "temperature", "temp_c", "outside_temp"))
 
         stops = first_live(data, "next_stops", "stops", "following_stops")
         tel["next_stops"] = [
@@ -445,6 +510,36 @@ class TelemetryEngine:
         self._delay_gate_tier2_armed = True
         self._delay_gate_tier2_fired = False
         self._delay_gate_last_fired_trip = None
+
+        # ============================================================
+        # NEW: Passenger Comfort / G-Force Envelope
+        # ============================================================
+        self._comfort_score = 100.0
+        self._standing_comfort_penalties = 0
+        self._last_comfort_event_ts = None
+
+        # ============================================================
+        # NEW: Speed-Limit Delta & Zone Awareness
+        # ============================================================
+        self._max_overspeed_kmh = 0.0
+        self._overspeed_duration_sec = 0.0
+        self._speeding_count = 0
+        self._in_overspeed = False
+        self._overspeed_start_ts = None
+        self._last_packet_ts = None
+
+        # ============================================================
+        # NEW: Signal / Bridge Watchdog & Packet-Loss Counter
+        # ============================================================
+        self._dropped_or_stale_gaps = 0
+        self._last_packet_gap_start = None
+
+        # ============================================================
+        # NEW: Incident Cooldown / Duplicate-Spam Guard
+        # ============================================================
+        self._last_incident_signature = None
+        self._last_incident_ts = None
+
         self._log("trip_reset", {"reason": reason, "route": route, "bus_type": bus, "ui_visible": False})
 
     def end_trip(self, reason: str = "manual") -> None:
@@ -453,6 +548,58 @@ class TelemetryEngine:
         self._fresh_trip_pending = True
         self._clear_context()
         self._log("trip_reset", {"reason": reason, "ui_visible": False})
+        # Persist shift history
+        self._save_shift_history()
+
+    def _save_shift_history(self) -> None:
+        """Persist the completed shift to data/shift_history.json (max 20 entries)."""
+        try:
+            tel = self.latest_raw or {}
+            # Only save if trip was active
+            if not self.trip_started_at:
+                return
+
+            shift_entry = {
+                "trip_id": self.trip_id,
+                "ended_at": now(),
+                "route": safe_text(tel.get("route")),
+                "bus_type": safe_text(tel.get("bus_type")),
+                "final_score": None,  # Filled in when grading happens
+                "max_delay_sec": self._metric_max_delay,
+                "min_delay_sec": self._metric_min_delay,
+                "hard_brake_count": self._metric_hard_brake,
+                "dispatch_compliance_miss_count": self._metric_dispatch_miss,
+                "incident_count": self._metric_incidents,
+            }
+
+            # Load existing history
+            history: List[Dict[str, Any]] = []
+            if SHIFT_HISTORY_PATH.exists():
+                try:
+                    with SHIFT_HISTORY_PATH.open("r", encoding="utf-8") as f:
+                        history = json.load(f)
+                        if isinstance(history, list):
+                            history = history
+                except Exception:
+                    history = []
+
+            # Add new entry at the beginning (newest first)
+            history.insert(0, shift_entry)
+
+            # Cap at MAX_SHIFT_HISTORY
+            if len(history) > MAX_SHIFT_HISTORY:
+                history = history[:MAX_SHIFT_HISTORY]
+
+            # Atomic write
+            SHIFT_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = SHIFT_HISTORY_PATH.with_suffix(".tmp")
+            with tmp_path.open("w", encoding="utf-8") as f:
+                json.dump(history, f, ensure_ascii=False, indent=2)
+            tmp_path.replace(SHIFT_HISTORY_PATH)
+
+            self._log("shift_saved", {"trip_id": self.trip_id, "count": len(history)})
+        except Exception as exc:
+            print(f"[telemetry] failed to save shift history: {exc}")
 
     def _detect_rollover(self, tel: Dict[str, Any]) -> None:
         route = safe_text(tel.get("route"))
@@ -537,6 +684,17 @@ class TelemetryEngine:
         self._log("delay_reason_flash", {"reason": clean, "ui_visible": False})
         return {"ok": True, "reason": clean, "waiting": False}
 
+    def mark_delay_reason(self, reason: str) -> Dict[str, Any]:
+        """Alias for select_delay_reason for API compatibility."""
+        return self.select_delay_reason(reason)
+
+    def apply_delay_decision(self, decision: Dict[str, Any]) -> None:
+        """Apply the delay decision from AI."""
+        self.pending_delay_decision = dict(decision or {})
+        self.last_dispatch = dict(decision or {})
+        self.awaiting_delay_reason = False
+        self.delay_reason = None
+
     def set_dispatch_decision(self, decision: Dict[str, Any]) -> None:
         self.pending_delay_decision = dict(decision or {})
         self.last_dispatch = dict(decision or {})
@@ -584,7 +742,7 @@ class TelemetryEngine:
     def set_custom_stop(self, stop: str) -> Dict[str, Any]:
         clean = safe_text(stop)
         if not clean:
-            return {"ok": False, "reason": "empty_stop"}
+            raise ValueError("empty_stop")
         if not (self.pending_delay_decision or {}).get("require_user_stop_choice"):
             return {"ok": False, "reason": "no_custom_stop_gate"}
         decision = dict(self.pending_delay_decision or {})
@@ -602,6 +760,43 @@ class TelemetryEngine:
     def set_incident(self, incident: Dict[str, Any]) -> None:
         self._metric_incidents += 1
         self._log("incident_reported", {"incident": clone(incident)})
+
+    def check_incident_cooldown(self, incident_type: str, custom_incident: str = "", note: str = "") -> Dict[str, Any]:
+        """
+        Check if the incident signature is on cooldown (15s).
+        Returns dict with 'allowed' (bool), 'retry_after_sec' (float), 'cooldown' (bool).
+        """
+        # Build incident signature (all lowercase for case-insensitive matching)
+        custom = (custom_incident or "").strip().lower()
+        note_clean = (note or "").strip().lower()
+        incident_type_lower = (incident_type or "").strip().lower()
+        signature = f"{incident_type_lower}|{custom}|{note_clean}"
+        current_ts = now()
+
+        # If force bypass is requested (signature will be different), we don't check cooldown
+        # This is handled by the caller passing force=true or different custom/note
+
+        if self._last_incident_signature == signature and self._last_incident_ts is not None:
+            elapsed = current_ts - self._last_incident_ts
+            if elapsed < 15.0:
+                retry_after = 15.0 - elapsed
+                self._log("incident_cooldown_triggered", {
+                    "signature": signature,
+                    "elapsed_sec": round(elapsed, 1),
+                    "retry_after_sec": round(retry_after, 1),
+                    "ui_visible": True
+                })
+                return {
+                    "allowed": False,
+                    "cooldown": True,
+                    "retry_after_sec": round(retry_after, 1),
+                    "signature": signature,
+                }
+
+        # Update last incident signature and timestamp
+        self._last_incident_signature = signature
+        self._last_incident_ts = current_ts
+        return {"allowed": True, "cooldown": False}
 
     def trip_summary(self) -> Dict[str, Any]:
         tel = self.latest_raw or {}
@@ -626,16 +821,30 @@ class TelemetryEngine:
             "hard_brake_count": self._metric_hard_brake,
             "hard_accel_count": self._metric_hard_accel,
             "high_lateral_g_count": self._metric_high_g,
-            "speeding_count": 0,
+            "speeding_count": self._speeding_count,
             "early_departure_count": self._metric_early,
             "max_speed_kmh": round(self._metric_max_speed, 2),
             "max_delay_sec": self._metric_max_delay,
             "min_delay_sec": self._metric_min_delay,
             "dispatch_compliance_miss_count": self._metric_dispatch_miss,
             "incident_count": self._metric_incidents,
+            "door_open_moving_count": self._door_open_moving_count,
+            "short_stop_count": self._short_stop_count,
+            # NEW: Passenger Comfort / G-Force Envelope
+            "comfort_score": round(self._comfort_score, 1),
+            "standing_comfort_penalties": self._standing_comfort_penalties,
+            # NEW: Speed-Limit Delta & Zone Awareness
+            "max_overspeed_kmh": round(self._max_overspeed_kmh, 1),
+            "overspeed_duration_sec": round(self._overspeed_duration_sec, 1),
+            # NEW: Signal / Bridge Watchdog
+            "dropped_or_stale_gaps": self._dropped_or_stale_gaps,
         }
 
     def _update_metrics(self, tel: Dict[str, Any]) -> None:
+        # Skip metrics update when sim is paused (prevents false metrics during pause)
+        if self.sim_paused:
+            return
+
         self._metric_samples += 1
         delay = to_float(tel.get("delay_sec"))
         if delay is not None:
@@ -657,6 +866,145 @@ class TelemetryEngine:
         high_g = to_float(self.config.get("thresholds", {}).get("high_lateral_g"))
         if lateral is not None and high_g is not None and abs(lateral) > high_g:
             self._metric_high_g += 1
+
+        # ============================================================
+        # NEW: Door-Interlock & Short-Stop Tracking
+        # ============================================================
+        speed = to_float(tel.get("speed_kmh")) or 0.0
+        doors_open = tel.get("doors_open")
+        current_stop = safe_text(tel.get("current_stop"))
+
+        # Door-open-moving: increment (debounced per open-door cycle)
+        # when doors_open == true and speed_kmh > 3.0
+        if doors_open is True and speed > 3.0:
+            if self._door_open_moving_last != "open":
+                self._door_open_moving_count += 1
+                self._door_open_moving_last = "open"
+                self._log("door_open_moving", {"speed_kmh": speed, "count": self._door_open_moving_count, "ui_visible": False})
+        elif doors_open is not True:
+            self._door_open_moving_last = None
+
+        # Short-stop tracking: track dwell at current_stop
+        # Count skipped/rushed stop if current_stop changes after < 3.0s dwell
+        # WITHOUT doors_open ever becoming true during that stop window
+        if current_stop is not None and current_stop != self._last_current_stop:
+            # Stop changed - check if previous stop was short/rushed
+            if self._current_stop_dwell_start is not None:
+                dwell = now() - self._current_stop_dwell_start
+                if dwell < 3.0 and not self._stop_dwell_doors_open:
+                    self._short_stop_count += 1
+                    self._log("short_stop_detected", {
+                        "stop": self._last_current_stop,
+                        "dwell_sec": round(dwell, 1),
+                        "count": self._short_stop_count,
+                        "ui_visible": False
+                    })
+            # Start tracking new stop
+            self._current_stop_dwell_start = now()
+            self._last_current_stop = current_stop
+            self._stop_dwell_doors_open = False
+        elif current_stop is not None and current_stop == self._last_current_stop:
+            # Same stop - track if doors opened during dwell
+            if doors_open is True:
+                self._stop_dwell_doors_open = True
+
+        # Reset dwell tracking if current_stop becomes None (between stops)
+        elif current_stop is None and self._last_current_stop is not None:
+            self._current_stop_dwell_start = None
+            self._last_current_stop = None
+            self._stop_dwell_doors_open = False
+
+        # ============================================================
+        # NEW: Passenger Comfort / G-Force Envelope
+        # ============================================================
+        # Ignore when sim_paused, speed < 5 km/h, or collision
+        collision = tel.get("collision")
+        # Compute conditions locally (same logic as get_snapshot)
+        ambient_temp_c = to_float(tel.get("ambient_temp_c"))
+        in_game_hour = tel.get("in_game_hour")
+        is_night = in_game_hour is not None and (in_game_hour >= 21 or in_game_hour < 5)
+        is_freezing = ambient_temp_c is not None and ambient_temp_c <= 2.0
+        if not self.sim_paused and speed >= 5.0 and not collision:
+            current_ts = now()
+            # Debounce: min 1.5s between comfort events
+            if self._last_comfort_event_ts is None or (current_ts - self._last_comfort_event_ts) >= 1.5:
+                penalty = 0.0
+                # Adjust braking thresholds for freezing conditions
+                hard_brake_threshold_severe = -3.2 if not is_freezing else -3.5
+                hard_brake_threshold_moderate = -2.5 if not is_freezing else -2.8
+                if accel is not None:
+                    if accel < hard_brake_threshold_severe:
+                        penalty = 3.5
+                    elif accel < hard_brake_threshold_moderate:
+                        penalty = 2.0
+                    elif accel > 2.2:
+                        penalty = 1.5
+                if lateral is not None and abs(lateral) > 0.35:
+                    penalty = max(penalty, 2.0)
+                if penalty > 0.0:
+                    self._comfort_score = max(0.0, self._comfort_score - penalty)
+                    self._standing_comfort_penalties += 1
+                    self._last_comfort_event_ts = current_ts
+                    self._log("comfort_penalty", {"penalty": penalty, "score": self._comfort_score, "count": self._standing_comfort_penalties, "is_freezing": is_freezing, "ui_visible": False})
+
+        # ============================================================
+        # NEW: Speed-Limit Delta & Zone Awareness
+        # ============================================================
+        speed_limit = to_float(tel.get("speed_limit_kmh"))
+        current_ts = now()
+        if speed_limit is not None and speed_limit > 0 and not self.sim_paused:
+            overspeed_delta = speed - speed_limit
+            # Track max overspeed
+            if overspeed_delta > self._max_overspeed_kmh:
+                self._max_overspeed_kmh = overspeed_delta
+            # Track overspeed duration (when > speed_limit + 3 km/h)
+            if overspeed_delta > 3.0:
+                if not self._in_overspeed:
+                    self._in_overspeed = True
+                    self._overspeed_start_ts = current_ts
+                else:
+                    # Accumulate duration with dt clamped to 2.0s to prevent lag spikes
+                    dt = current_ts - (self._last_packet_ts or current_ts)
+                    if dt > 2.0:
+                        dt = 2.0
+                    self._overspeed_duration_sec += dt
+            else:
+                if self._in_overspeed:
+                    self._in_overspeed = False
+                    self._overspeed_start_ts = None
+            # Speeding count: discrete episodes with 2.0s debounce
+            # Increment when we've been in overspeed continuously for 2s
+            if self._in_overspeed and self._overspeed_start_ts is not None:
+                if current_ts - self._overspeed_start_ts >= 2.0:
+                    # Check if we haven't already counted this episode
+                    if not hasattr(self, '_overspeed_counted') or not self._overspeed_counted:
+                        self._speeding_count += 1
+                        self._overspeed_counted = True
+                        self._log("speeding_episode", {"overspeed_kmh": round(overspeed_delta, 1), "count": self._speeding_count, "ui_visible": False})
+            else:
+                # Reset the counted flag when not in overspeed
+                self._overspeed_counted = False
+
+        # ============================================================
+        # NEW: Signal / Bridge Watchdog & Packet-Loss Counter
+        # ============================================================
+        # Track gaps between UDP packets while trip active and not sim_paused
+        # Use the previous packet timestamp for gap detection
+        if self.trip_active and not self.sim_paused:
+            if self._last_packet_ts is not None:
+                gap = current_ts - self._last_packet_ts
+                if gap > 5.0:
+                    # Only count once per silence episode
+                    if self._last_packet_gap_start is None:
+                        self._last_packet_gap_start = current_ts
+                        self._dropped_or_stale_gaps += 1
+                        self._log("packet_gap_detected", {"gap_sec": round(gap, 1), "count": self._dropped_or_stale_gaps, "ui_visible": False})
+                else:
+                    # Gap closed
+                    self._last_packet_gap_start = None
+
+        # Update last packet timestamp for next iteration
+        self._last_packet_ts = current_ts
 
     # ----------------------------------------------------------- packet intake
     async def handle_packet(self, raw: Any, addr: Any = None) -> None:
@@ -691,6 +1039,26 @@ class TelemetryEngine:
             self._update_metrics(candidate)
             self._capture_context(candidate)
             self._fresh_trip_pending = False
+
+            # Update pause detection state from packet
+            in_game_time = candidate.get("in_game_time")
+            if in_game_time:
+                # Initialize _last_progress_ts on first receipt of in_game_time
+                if self._last_progress_ts is None:
+                    self._last_progress_ts = now()
+                if self._last_in_game_time is not None and self._last_in_game_time == in_game_time:
+                    # Game time hasn't advanced - check for freeze
+                    if self._last_progress_ts is not None and now() - self._last_progress_ts > 5.0:
+                        if not self.sim_paused:
+                            self.sim_paused = True
+                            self._log("sim_paused", {"in_game_time": in_game_time, "ui_visible": False})
+                else:
+                    # Game time advanced
+                    if self.sim_paused:
+                        self.sim_paused = False
+                        self._log("sim_resumed", {"in_game_time": in_game_time, "ui_visible": False})
+                    self._last_in_game_time = in_game_time
+                    self._last_progress_ts = now()
 
             self._refresh_reminders(candidate)
             await self._evaluate_gates(candidate)
@@ -733,12 +1101,55 @@ class TelemetryEngine:
                 self._log("delay_reason_flash", {"ui_visible": True})
                 await self.broadcast({"type": "delay_reason_flash", "ts": now()})
 
+        # ============================================================
+        # NEW: Pause Freeze Detection
+        # ============================================================
+        in_game_time = tel.get("in_game_time")
+        if in_game_time:
+            # Initialize _last_progress_ts on first receipt of in_game_time
+            if self._last_progress_ts is None:
+                self._last_progress_ts = now()
+            if self._last_in_game_time is not None and self._last_in_game_time == in_game_time:
+                # Game time hasn't advanced
+                if self._last_progress_ts is not None and now() - self._last_progress_ts > 5.0:
+                    if not self.sim_paused:
+                        self.sim_paused = True
+                        self._log("sim_paused", {"in_game_time": in_game_time, "ui_visible": False})
+                        await self.broadcast_snapshot()
+            else:
+                # Game time advanced
+                if self.sim_paused:
+                    self.sim_paused = False
+                    self._log("sim_resumed", {"in_game_time": in_game_time, "ui_visible": False})
+                    await self.broadcast_snapshot()
+                self._last_in_game_time = in_game_time
+                self._last_progress_ts = now()
+
+        # ============================================================
+        # NEW: Terminus Auto-Prompt (End of Route)
+        # ============================================================
+        if not self._terminus_ready and not self._terminus_ready_dismissed:
+            progress = to_float(tel.get("tour_completion_pct")) or 0.0
+            speed = to_float(tel.get("speed_kmh")) or 0.0
+            doors_open = tel.get("doors_open")
+            if progress >= 98.0 and speed < 2.0 and doors_open is True:
+                if self._current_stop_dwell_start is None:
+                    self._current_stop_dwell_start = now()
+                elif now() - self._current_stop_dwell_start > 10.0:
+                    self._terminus_ready = True
+                    self._log("terminus_ready", {"progress": progress, "speed": speed, "ui_visible": True})
+                    await self.broadcast({"type": "terminus_ready", "ts": now()})
+            else:
+                self._current_stop_dwell_start = None
+
     # --------------------------------------------------- Dispatch Compliance Check
     async def _check_dispatch_compliance(
         self, tel: Dict[str, Any], speed_kmh: float, active_warning: Dict[str, Any]
     ) -> None:
         """Check compliance with active VÉSZLEÁLLÁS and RÖVIDÍTÉS directives."""
+        print(f"DEBUG _check_dispatch_compliance: active_warning={active_warning}, speed_kmh={speed_kmh}")
         status_tag = active_warning.get("status_tag") or ""
+        print(f"DEBUG _check_dispatch_compliance: status_tag='{status_tag}'")
 
         # --- VÉSZLEÁLLÁS (Emergency Stop) compliance ---
         if status_tag == "VÉSZLEÁLLÁS":
@@ -865,15 +1276,16 @@ class TelemetryEngine:
             await self.broadcast_snapshot()
 
         # --- Tier 3: Major Recovery Auto-Clear (delay_sec < 60) ---
-        # Clear any pending delay decision and re-arm Tier 2 on recovery
+        # Clear any pending delay decision and Tier 1, but DO NOT re-arm Tier 2
+        # Tier 2 should only fire once per trip (reset only in reset_trip())
         if delay_sec is not None and delay_sec < 60.0:
             if self.pending_delay_decision is not None:
                 self.pending_delay_decision = None
                 self.awaiting_delay_reason = False
                 self.delay_reason = None
             self._delay_gate_tier1_active = False
-            self._delay_gate_tier2_armed = True  # Re-arm Tier 2 on recovery
-            self._delay_gate_tier2_fired = False
+            # NOTE: Do NOT re-arm _delay_gate_tier2_armed here. Tier 2 fires once per trip.
+            # self._delay_gate_tier2_fired = False  # REMOVED: Do not reset on recovery
             self._log("delay_tier3_recovery", {"delay_sec": delay_sec, "ui_visible": False})
             await self.broadcast_snapshot()
 
@@ -892,7 +1304,7 @@ class TelemetryEngine:
             (remaining is not None and remaining > 0 and delay_sec >= 0.4 * remaining)
         )
 
-        if tier2_condition and self._delay_gate_tier2_armed and not self._delay_gate_tier2_fired:
+        if (tier2_condition and self._delay_gate_tier2_armed and not self._delay_gate_tier2_fired and self._delay_gate_last_fired_trip != self.trip_id):
             # Fire Tier 2 gate (50% delay trigger equivalent)
             self._delay_gate_tier2_armed = False
             self._delay_gate_tier2_fired = True
@@ -913,11 +1325,30 @@ class TelemetryEngine:
             await self.broadcast({"type": "delay_reason_flash", "ts": now()})
             await self.broadcast_snapshot()
 
+    def _get_connection_status(self) -> str:
+        """Return explicit connection status: ONLINE, LAG, or OFFLINE."""
+        if not self.latest_ts:
+            return "OFFLINE"
+        age = now() - self.latest_ts
+        if self.sim_paused:
+            return "OFFLINE"
+        if age < 3.0:
+            return "ONLINE"
+        elif age < 10.0:
+            return "LAG"
+        else:
+            return "OFFLINE"
+
     # ---------------------------------------------------------------- snapshot
     def get_snapshot(self) -> Dict[str, Any]:
         tel = clone(self.latest_raw or {})
         # Add telemetry_meta for debug page and UI convenience
         delay_sec = tel.get("delay_sec")
+        layover_sec = self.config.get("layover_sec", 600)
+        # Compute net return delay (delay after subtracting layover/turnaround time)
+        net_return_delay_sec = None
+        if delay_sec is not None:
+            net_return_delay_sec = delay_sec - layover_sec
         # Determine delay severity for tiered gates (exact KÉSÉS color coding)
         delay_severity = "normal"
         if delay_sec is not None:
@@ -929,6 +1360,28 @@ class TelemetryEngine:
                 delay_severity = "late_info"           # Cyan
             else:
                 delay_severity = "late_critical"       # Red
+        # Derive conditions object (weather/visibility context)
+        in_game_hour = tel.get("in_game_hour")
+        ambient_temp_c = to_float(tel.get("ambient_temp_c"))
+        is_night = False
+        if in_game_hour is not None:
+            is_night = in_game_hour >= 21 or in_game_hour < 5
+        is_freezing = False
+        if ambient_temp_c is not None:
+            is_freezing = ambient_temp_c <= 2.0
+        conditions_tags = []
+        if is_night:
+            conditions_tags.append("night")
+        if is_freezing:
+            conditions_tags.append("freezing")
+        conditions = {
+            "is_night": is_night,
+            "is_freezing": is_freezing,
+            "tags": conditions_tags,
+            "ambient_temp_c": ambient_temp_c,
+            "in_game_hour": in_game_hour,
+        }
+
         telemetry_meta = {
             "delay_display": format_delay(delay_sec),
             "delay_severity": delay_severity,
@@ -943,6 +1396,9 @@ class TelemetryEngine:
             "tour_completion_pct": tel.get("tour_completion_pct"),
             "scheduled_runtime_sec": tel.get("scheduled_runtime_sec"),
             "delay_sec": delay_sec,
+            "layover_sec": layover_sec,
+            "net_return_delay_sec": net_return_delay_sec,
+            "conditions": conditions,
         }
         return {
             "ok": True,
@@ -972,6 +1428,8 @@ class TelemetryEngine:
                 "online": bool(self.latest_ts and now() - self.latest_ts < 10),
                 "last_packet_at": self.last_packet_at,
                 "packet_count": self.packet_count,
+                "dropped_or_stale_gaps": self._dropped_or_stale_gaps,
+                "status": self._get_connection_status(),
             },
             "trip": {
                 "trip_id": self.trip_id,
@@ -985,6 +1443,14 @@ class TelemetryEngine:
                 "custom_stop": (self.pending_delay_decision or {}).get("selected_custom_stop"),
                 "delay_reason": self.delay_reason,
                 "bus_start_cycle": self._bus_start_cycle,
+                "terminus_ready": self._terminus_ready,
+                "sim_paused": self.sim_paused,
+                "comfort_score": round(self._comfort_score, 1),
+                "max_overspeed_kmh": round(self._max_overspeed_kmh, 1),
+                "overspeed_duration_sec": round(self._overspeed_duration_sec, 1),
+                "layover_sec": layover_sec,
+                "net_return_delay_sec": net_return_delay_sec,
+                "conditions": conditions,
             },
             "pending_delay_decision": clone(self.pending_delay_decision),
             "last_dispatch": clone(self.last_dispatch),

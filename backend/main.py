@@ -6,6 +6,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Set
 
+# Shift history persistence
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+SHIFT_HISTORY_PATH = DATA_DIR / "shift_history.json"
+MAX_SHIFT_HISTORY = 20
+
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -90,6 +95,7 @@ config: Dict[str, Any] = {}
 ai_client: AIClient | None = None
 engine: TelemetryEngine | None = None
 _udp_task_started = False
+_config_lock = asyncio.Lock()
 
 
 async def broadcast_event(event_type: str, payload: Dict[str, Any] = None) -> None:
@@ -207,38 +213,39 @@ async def dismiss_reminder(payload: Dict[str, Any]) -> Dict[str, Any]:
 @app.post("/api/config")
 async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
     global config
-    current = dict(config)
-    data = req.model_dump(exclude_none=True)
-    # handle masked key: empty string means keep existing
-    if "nvidia_api_key" in data:
-        if data["nvidia_api_key"] == "":
-            data.pop("nvidia_api_key")
-        else:
-            current["nvidia_api_key"] = data["nvidia_api_key"]
-            data.pop("nvidia_api_key", None)
-    # thresholds merge
-    if "thresholds" in data and isinstance(data["thresholds"], dict):
-        current_thresholds = dict(current.get("thresholds") or {})
-        current_thresholds.update(data["thresholds"])
-        current["thresholds"] = current_thresholds
-        data.pop("thresholds")
-    current.update(data)
-    config = save_config(current)
-    _ai().update_config(config)
-    _engine().update_config(config)
+    async with _config_lock:
+        current = dict(config)
+        data = req.model_dump(exclude_none=True)
+        # handle masked key: empty string means keep existing
+        if "nvidia_api_key" in data:
+            if data["nvidia_api_key"] == "":
+                data.pop("nvidia_api_key")
+            else:
+                current["nvidia_api_key"] = data["nvidia_api_key"]
+                data.pop("nvidia_api_key", None)
+        # thresholds merge
+        if "thresholds" in data and isinstance(data["thresholds"], dict):
+            current_thresholds = dict(current.get("thresholds") or {})
+            current_thresholds.update(data["thresholds"])
+            current["thresholds"] = current_thresholds
+            data.pop("thresholds")
+        current.update(data)
+        config = save_config(current)
+        _ai().update_config(config)
+        _engine().update_config(config)
 
-    # If UDP port changed, restart UDP listener
-    # (Simple approach: always safe to restart)
-    try:
-        await _engine().stop_udp()
-        await _engine().start_udp()
-    except Exception:
-        # if restart fails (e.g. port busy), keep running with previous state
-        pass
+        # If UDP port changed, restart UDP listener
+        # (Simple approach: always safe to restart)
+        try:
+            await _engine().stop_udp()
+            await _engine().start_udp()
+        except Exception:
+            # if restart fails (e.g. port busy), keep running with previous state
+            pass
 
-    _log("config_updated", {"keys": list(req.model_dump(exclude_none=True).keys())})
-    await _engine().broadcast_snapshot()
-    return {"ok": True, "config": public_config(config)}
+        _log("config_updated", {"keys": list(req.model_dump(exclude_none=True).keys())})
+        await _engine().broadcast_snapshot()
+        return {"ok": True, "config": public_config(config)}
 
 
 @app.get("/api/state")
@@ -310,22 +317,44 @@ async def delete_logbook_entry(entry_id: int) -> Dict[str, Any]:
     raise HTTPException(status_code=501, detail="delete_not_implemented")
 
 
+# -------------------- Shifts History API --------------------
+@app.get("/api/shifts")
+async def get_shifts(limit: int = 20) -> Dict[str, Any]:
+    """Get shift history (newest first, capped at MAX_SHIFT_HISTORY)."""
+    if not SHIFT_HISTORY_PATH.exists():
+        return {"ok": True, "shifts": []}
+    try:
+        with SHIFT_HISTORY_PATH.open("r", encoding="utf-8") as f:
+            history = json.load(f)
+            if not isinstance(history, list):
+                history = []
+    except Exception:
+        history = []
+    # Cap at limit
+    history = history[:max(1, min(limit, MAX_SHIFT_HISTORY))]
+    return {"ok": True, "shifts": history}
+
+
 @app.post("/api/delay/reason")
 async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
     eng = _engine()
     async with eng.lock:
+        # Idempotent: if there's already a pending decision, return it
+        if eng.pending_delay_decision:
+            return {"ok": True, "decision": eng.pending_delay_decision, "note": "already_processed"}
         if not eng.awaiting_delay_reason:
-            # idempotent: if already decided, return last
-            if eng.pending_delay_decision:
-                return {"ok": True, "decision": eng.pending_delay_decision, "note": "already_processed"}
             raise HTTPException(status_code=409, detail="not_awaiting_delay_reason")
         context = eng.mark_delay_reason(req.reason)
 
     # Call AI outside lock
+    # Include layover and net return delay for AI to distinguish covered vs actual delay
+    layover_sec = config.get("layover_sec", 600)
+    delay_sec_val = context.get("delay_sec")
+    net_return_delay_sec = (delay_sec_val - layover_sec) if delay_sec_val is not None else None
     payload = {
         "route": context.get("route"),
         "bus_type": context.get("bus_type"),
-        "delay_sec": context.get("delay_sec"),
+        "delay_sec": delay_sec_val,
         "scheduled_runtime_sec": context.get("scheduled_runtime_sec"),
         "tour_completion_pct": (eng.latest_raw or {}).get("tour_completion_pct"),
         "next_stops": (eng.latest_raw or {}).get("next_stops") or [],
@@ -342,6 +371,8 @@ async def post_delay_reason(req: DelayReasonRequest) -> Dict[str, Any]:
         "units": "SI_preferred",
         "metrics": eng.metrics,
         "language": config.get("app_lang", "hu"),
+        "layover_sec": layover_sec,
+        "net_return_delay_sec": net_return_delay_sec,
     }
     decision = await _ai().decide_delay(payload)
 
@@ -369,7 +400,7 @@ async def post_delay_custom_stop(req: CustomStopRequest) -> Dict[str, Any]:
         if not eng.trip_active:
             raise HTTPException(status_code=409, detail="no_active_trip")
         has_delay_dispatch_flow = bool(eng.pending_delay_decision) or (
-            isinstance(eng.active_warning, dict) and eng.active_warning.get("kind") == "delay_decision"
+            isinstance(eng.active_warning, dict) and eng.active_warning.get("status_tag", "").startswith("OFFLINE")
         )
         if not has_delay_dispatch_flow:
             raise HTTPException(status_code=409, detail="no_pending_delay_decision")
@@ -386,12 +417,38 @@ async def post_delay_custom_stop(req: CustomStopRequest) -> Dict[str, Any]:
 @app.post("/api/incident")
 async def post_incident(req: IncidentRequest) -> Dict[str, Any]:
     eng = _engine()
+    async with eng.lock:
+        if eng.active_warning:
+            raise HTTPException(status_code=409, detail="active_warning_exists")
+
+        # Check incident cooldown (15s per signature)
+        # Allow bypass with force=true
+        force = (req.model_dump().get("force") if hasattr(req, "model_dump") else False) or False
+        if not force:
+            cooldown_check = eng.check_incident_cooldown(
+                incident_type=req.incident_type,
+                custom_incident=req.custom_incident or "",
+                note=req.note or "",
+            )
+            if not cooldown_check.get("allowed", True):
+                retry_after = cooldown_check.get("retry_after_sec", 15)
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "ok": False,
+                        "cooldown": True,
+                        "retry_after_sec": retry_after,
+                        "message": f"Incident cooldown active. Try again in {retry_after:.1f}s or use force=true.",
+                    },
+                )
     incident = req.model_dump()
     # Build rich, SI-oriented operational payload for the AI (AI is called only on this incident gate).
     tel = eng.latest_raw or {}
     profile = load_profile()
     next_stops = tel.get("next_stops") if isinstance(tel.get("next_stops"), list) else []
     next_stops = [str(s).strip() for s in next_stops[:5] if s is not None and str(s).strip()]
+    # Include conditions (weather/visibility context) for AI decision
+    conditions = (eng.latest_raw or {}).get("conditions") or {}
     payload = {
         "incident": {
             "incident_type": incident.get("incident_type"),
@@ -415,6 +472,7 @@ async def post_incident(req: IncidentRequest) -> Dict[str, Any]:
             "in_game_hour": tel.get("in_game_hour"),
             "ambient_temp_c": tel.get("ambient_temp_c"),
         },
+        "conditions": conditions,
         "trip": eng.trip_summary(),
         "driver_profile": {
             "average_score": profile.get("average_score"),
@@ -458,10 +516,9 @@ async def _run_grade(reason: str, eng: TelemetryEngine) -> Dict[str, Any]:
     async with eng.lock:
         trip = eng.trip_summary()
         metrics = dict(eng.metrics)
-        warning = eng.active_warning
+        conditions = eng.latest_raw.get("conditions", {})
+        # Do NOT include active_warning in grading payload to avoid context pollution
         trip_id = eng.trip_id
-        # include active warning in summary for grading context
-        trip["active_warning_at_grade"] = warning
 
     incidents = list_incidents(limit=50)
     # filter to current trip when possible
@@ -476,6 +533,7 @@ async def _run_grade(reason: str, eng: TelemetryEngine) -> Dict[str, Any]:
         "driver_profile": load_profile(),
         "recent_incidents": recent_incidents,
         "language": config.get("app_lang", "hu"),
+        "conditions": conditions,
         # explicit note to model (also enforced in prompt)
         "critical_rule": "Do NOT evaluate or penalize stop dwell time / megállóhelyi állásidő.",
     }
@@ -502,8 +560,8 @@ async def post_warning_resolve(req: WarningResolveRequest) -> Dict[str, Any]:
     async with eng.lock:
         warning = eng.active_warning
         if not warning:
-            # nothing to resolve; be idempotent
-            return {"ok": True, "resolved": False, "message": "no_active_warning"}
+            # nothing to resolve; return 409 for consistency
+            raise HTTPException(status_code=409, detail="no_active_warning")
         cancels_route = bool(warning.get("cancels_route")) or (warning.get("decision") in {"SHORT_TURN", "CANCEL_AND_WAIT"})
         resolved = eng.resolve_warning()
         trip_id = resolved.get("trip_id")

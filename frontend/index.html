@@ -30,6 +30,10 @@
         <span class="obu-value mono" id="valDelay">--:--</span>
       </div>
       <div class="obu-cell">
+        <span class="obu-label" id="lblTurnaround">Visszaind.</span>
+        <span class="obu-value mono" id="valTurnaround">—</span>
+      </div>
+      <div class="obu-cell">
         <span class="obu-label" id="lblGameTime">Játékidő</span>
         <span class="obu-value mono" id="valGameTime">--:--</span>
       </div>
@@ -57,6 +61,7 @@
       <button class="tab-btn active" data-tab="terminal" id="tabBtnTerminal">Terminál</button>
       <button class="tab-btn" data-tab="profile" id="tabBtnProfile">Sofőr akta</button>
       <button class="tab-btn" data-tab="logbook" id="tabBtnLogbook">Naplókönyv</button>
+      <button class="tab-btn" data-tab="events" id="tabBtnEvents">Eseménynapló</button>
       <button class="tab-btn" data-tab="settings" id="tabBtnSettings">Beállítások</button>
       <button class="tab-btn" data-tab="telemetry" id="tabBtnTelemetry">Telemetria</button>
     </nav>
@@ -188,6 +193,11 @@
               <div class="summary-row"><span class="summary-label" id="lblRuns">Értékelt menetek</span><span class="summary-value mono" id="profileRuns">0</span></div>
               <div class="summary-row"><span class="summary-label" id="lblAvgScore">Átlagpontszám</span><span class="summary-value mono" id="profileAvg">—</span></div>
               <div class="summary-row"><span class="summary-label" id="lblLastUpdate">Utolsó frissítés</span><span class="summary-value mono" id="profileUpdated">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblComfortScore">Utaskényelem (jelenlegi)</span><span class="summary-value mono" id="profileComfortScore">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblMaxOverspeed">Max túllépés</span><span class="summary-value mono" id="profileMaxOverspeed">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblOverspeedDur">Túllépés időtartam</span><span class="summary-value mono" id="profileOverspeedDur">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblConnStatus">Kapcsolat</span><span class="summary-value mono" id="profileConnStatus">—</span></div>
+              <div class="summary-row"><span class="summary-label" id="lblDroppedGaps">Csomagvesztés</span><span class="summary-value mono" id="profileDroppedGaps">0</span></div>
             </div>
             <div class="profile-block">
               <div class="field-label" id="lblRecurring">Visszatérő hibák</div>
@@ -308,6 +318,24 @@
         </div>
       </section>
 
+      <!-- EVENTS TAB -->
+      <section class="tab-panel" id="tab-events">
+        <div class="panel-grid">
+          <div class="panel span-2 focus-panel" tabindex="0">
+            <div class="panel-header">
+              <h2 id="hdrEvents">Eseménynapló</h2>
+              <div class="button-row">
+                <button class="btn btn-secondary btn-small" id="btnRefreshEvents">Frissítés</button>
+                <button class="btn btn-secondary btn-small" id="btnClearEvents">Törlés</button>
+              </div>
+            </div>
+            <div id="eventsList" class="events-list">
+              <div class="muted" id="eventsEmpty">Még nincs esemény.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- TELEMETRY TAB -->
       <section class="tab-panel" id="tab-telemetry">
         <div class="panel focus-panel" tabindex="0">
@@ -385,6 +413,26 @@
     </div>
   </div>
 </div>
+
+  <!-- Terminus Ready Modal -->
+  <div class="modal hidden" id="terminusModal" tabindex="-1" role="dialog" aria-labelledby="terminusModalTitle" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content terminus-modal-content">
+      <div class="modal-header">
+        <h3 id="terminusModalTitle">Járat befejezve</h3>
+        <button class="modal-close" id="terminusModalClose" aria-label="Bezárás">×</button>
+      </div>
+      <div class="modal-body terminus-modal-body">
+        <div class="terminus-icon">✓</div>
+        <h4 id="terminusModalMessage">A járat befejeződött. Szeretnéd most értékelni, vagy később?</h4>
+        <p class="muted small-note">A késés és megfelelési adatok rögzítve lettek.</p>
+        <div class="button-row">
+          <button class="btn btn-primary" id="btnGradeNow">Értékelés most</button>
+          <button class="btn btn-secondary" id="btnDismissTerminus">Mégse</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js?v=20261219"></script>
 </body>
