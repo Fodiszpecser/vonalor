@@ -295,7 +295,7 @@
 
     const connText = $('connText');
     const connDotWrap = $('valConn');
-    const connLabel = (!state.wsConnected)
+    const connLabel = !state.wsConnected
       ? (state.lang === 'en' ? 'OFFLINE' : 'OFFLINE')
       : (udpOk ? (state.lang === 'en' ? 'ONLINE' : 'ONLINE') : (state.lang === 'en' ? 'NO SIGNAL' : 'NINCS JEL'));
     if (connText) connText.textContent = connLabel;
@@ -344,6 +344,7 @@
       } else {
         delayClass += 'delay-ok';
       }
+    }
     delayEl.className = delayClass;
     delayEl.textContent = delayDisplay(delaySec);
 
@@ -629,10 +630,15 @@
       const payload = msg.payload || msg;
       // Refresh profile/grades after grade
       loadProfile().catch(() => {});
-      addLocalNotice(payload.auto
-        ? (state.lang === 'en' ? 'Automatic grade completed (cancelled/aborted route).' : 'Automatikus értékelés elkészült (törölt/megszakított járat).')
-        : (state.lang === 'en' ? 'Grade completed.' : 'Értékelés elkészült.')
-      );
+      let gradeMsg;
+      if (payload.auto) {
+        gradeMsg = state.lang === 'en'
+          ? 'Automatic grade completed (cancelled/aborted route).'
+          : 'Automatikus értékelés elkészült (törölt/megszakított járat).';
+      } else {
+        gradeMsg = state.lang === 'en' ? 'Grade completed.' : 'Értékelés elkészült.';
+      }
+      addLocalNotice(gradeMsg);
       return;
     }
 
